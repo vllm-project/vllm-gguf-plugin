@@ -11,6 +11,7 @@ from vllm.model_executor.layers.linear import (
     register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
@@ -37,7 +38,8 @@ from .utils import (
 # a dense GEMM instead of the MMQ kernel: the dequantized weight is read once for
 # all tokens, while the MMQ kernel's time grows linearly with the token count.
 # Per type, the smallest token count at which dequantize + GEMM was at least as
-# fast as MMQ for typical layer shapes (2048..17408 x 2048..17408, RTX A6000).
+# fast as MMQ for typical layer shapes (2048..17408 x 2048..17408, RTX A6000);
+# ROCm: see _DEQUANT_MIN_TOKENS_ROCM.
 _DEQUANT_MIN_TOKENS_BY_TYPE = {
     WeightType.Q4_0: 64,
     WeightType.Q4_1: 64,
@@ -60,9 +62,18 @@ _DEQUANT_MIN_TOKENS = (
 )
 
 
+# On ROCm the MMQ port is the slowest path at every token count (AMD Instinct
+# MI355X, gfx950: 88-425 us per GEMM already at 1 token; dequantize + GEMM took at
+# most 0.69x of that for every MMQ type and 1..2048 tokens), so every batch above
+# the MMVQ limit dequantizes.
+_DEQUANT_MIN_TOKENS_ROCM = 1
+
+
 def _use_dequant(num_tokens: int, weight_type: int) -> bool:
     if _DEQUANT_MIN_TOKENS is not None:
         return 0 < _DEQUANT_MIN_TOKENS <= num_tokens
+    if current_platform.is_rocm():
+        return num_tokens >= _DEQUANT_MIN_TOKENS_ROCM
     threshold = _DEQUANT_MIN_TOKENS_BY_TYPE.get(
         weight_type, _DEQUANT_MIN_TOKENS_DEFAULT
     )

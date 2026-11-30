@@ -257,6 +257,19 @@ def test_fused_mul_mat_dequant_dispatch(
             torch.testing.assert_close(output.float(), ref_dq, atol=atol, rtol=0)
 
 
+@pytest.mark.parametrize("rocm", [False, True])
+def test_dequant_threshold_platform(monkeypatch: pytest.MonkeyPatch, rocm: bool):
+    """Without VLLM_GGUF_DEQUANT_MIN_TOKENS: the per-type thresholds on CUDA, every
+    batch above the MMVQ limit on ROCm; the variable overrides both."""
+    monkeypatch.setattr(gguf_linear, "_DEQUANT_MIN_TOKENS", None)
+    monkeypatch.setattr(gguf_linear.current_platform, "is_rocm", lambda: rocm)
+    assert gguf_linear._use_dequant(1, GGMLQuantizationType.Q4_K) is rocm
+    assert gguf_linear._use_dequant(23, GGMLQuantizationType.Q6_K) is rocm
+    assert gguf_linear._use_dequant(32, GGMLQuantizationType.Q4_K)
+    monkeypatch.setattr(gguf_linear, "_DEQUANT_MIN_TOKENS", 0)
+    assert not gguf_linear._use_dequant(2048, GGMLQuantizationType.Q4_K)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
