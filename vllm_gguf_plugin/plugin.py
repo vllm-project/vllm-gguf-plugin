@@ -68,11 +68,20 @@ def _patch_engine_args() -> None:
                 self.model_weights = gguf_model
             if self.served_model_name is None:
                 self.served_model_name = [gguf_model]
-            self.model = _get_gguf_config_source(
+            config_source = _get_gguf_config_source(
                 gguf_model,
                 self.tokenizer if isinstance(self.tokenizer, str) else None,
                 self.hf_config_path,
             )
+            # Keep the GGUF reference in `model` so engine startup logs and
+            # early errors name the weights that are actually served.
+            # ModelConfig resolves the HF config and the generation config
+            # from `hf_config_path` in preference to `model`, and the
+            # tokenizer would otherwise default to the GGUF file itself.
+            if self.hf_config_path is None:
+                self.hf_config_path = config_source
+            if self.tokenizer is None or _is_gguf_reference(self.tokenizer):
+                self.tokenizer = config_source
         return original_create_model_config(self, *args, **kwargs)
 
     EngineArgs.create_model_config = create_model_config
