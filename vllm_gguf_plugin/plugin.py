@@ -48,6 +48,31 @@ def _get_gguf_config_source(
     return model
 
 
+def _check_local_gguf_config_bundle(gguf_model: str) -> None:
+    """Fail fast when a local GGUF file has no config bundle to serve from.
+
+    Only the offline-decidable case is checked: the GGUF file's own
+    directory has no ``config.json`` and no ``--hf-config-path`` or
+    ``--tokenizer`` was given, so config loading would fail much later
+    with an unrelated error. Explicit ``--hf-config-path`` setups are
+    never rejected: pointing at the original model repo is the supported
+    remedy when the GGUF directory does not carry the config files.
+    """
+    if not check_gguf_file(gguf_model):
+        return
+    model_dir = Path(gguf_model).parent
+    if (model_dir / "config.json").is_file():
+        return
+    raise ValueError(
+        f"No config.json next to the GGUF file {gguf_model}. vLLM serves a"
+        " GGUF model from the original model's Hugging Face config and"
+        " tokenizer files. Place the original model's config.json (and"
+        " tokenizer / chat-template files) in the same directory as the"
+        " GGUF file, or point at the original model with --hf-config-path,"
+        " e.g. --hf-config-path Qwen/Qwen3-0.6B."
+    )
+
+
 def _patch_engine_args() -> None:
     if getattr(EngineArgs, "_gguf_create_model_config_patched", False):
         return
@@ -73,6 +98,12 @@ def _patch_engine_args() -> None:
                 self.tokenizer if isinstance(self.tokenizer, str) else None,
                 self.hf_config_path,
             )
+            explicit_config_source = self.hf_config_path is not None or (
+                isinstance(self.tokenizer, str)
+                and not _is_gguf_reference(self.tokenizer)
+            )
+            if not explicit_config_source:
+                _check_local_gguf_config_bundle(gguf_model)
             # Keep the GGUF reference in `model` so engine startup logs and
             # early errors name the weights that are actually served.
             # ModelConfig resolves the HF config and the generation config
