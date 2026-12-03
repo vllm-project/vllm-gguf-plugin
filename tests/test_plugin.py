@@ -3,6 +3,7 @@
 import gc
 import weakref
 
+import pytest
 import torch
 import vllm.engine.arg_utils as arg_utils_module
 import vllm.model_executor.layers.linear as linear_module
@@ -275,10 +276,136 @@ def test_register_sets_engine_args_for_gguf_model(monkeypatch):
     engine_args.create_model_config()
 
     assert captured["config_format"] == "gguf"
-    assert captured["model"] == "/tmp/tokenizer"
+    # The GGUF reference stays in `model` so startup logs name the served
+    # weights; the config/tokenizer source moves to `hf_config_path`.
+    assert captured["model"] == "/tmp/model.gguf"
+    assert captured["hf_config_path"] == "/tmp/tokenizer"
+    assert captured["tokenizer"] == "/tmp/tokenizer"
     assert captured["model_weights"] == "/tmp/model.gguf"
     assert captured["quantization"] == "gguf"
     assert engine_args.load_format == "gguf"
+
+
+def test_local_gguf_model_reference_is_preserved(monkeypatch, tmp_path):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    (tmp_path / "config.json").write_text("{}")
+    engine_args = EngineArgs(model=str(gguf_path))
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == str(gguf_path)
+    assert captured["hf_config_path"] == str(tmp_path)
+    assert captured["tokenizer"] == str(tmp_path)
+    assert captured["model_weights"] == str(gguf_path)
+
+
+def test_local_gguf_without_config_bundle_fails_fast(monkeypatch, tmp_path):
+    register()
+
+    def fake_model_config(**kwargs):
+        raise AssertionError("config resolution must not run without config.json")
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(model=str(gguf_path))
+
+    with pytest.raises(ValueError, match="config.json"):
+        engine_args.create_model_config()
+
+
+def test_local_gguf_missing_config_ok_with_explicit_hf_config_path(
+    monkeypatch, tmp_path
+):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(
+        model=str(gguf_path),
+        hf_config_path="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == str(gguf_path)
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
+
+
+def test_local_gguf_missing_config_ok_with_explicit_tokenizer(monkeypatch, tmp_path):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(
+        model=str(gguf_path),
+        tokenizer="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == str(gguf_path)
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
+
+
+def test_remote_gguf_reference_is_preserved(monkeypatch):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    engine_args = EngineArgs(model="Qwen/Qwen3-0.6B-GGUF:Q8_0")
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "Qwen/Qwen3-0.6B-GGUF:Q8_0"
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B-GGUF"
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B-GGUF"
+
+
+def test_explicit_hf_config_path_is_kept_for_gguf_model(monkeypatch):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    engine_args = EngineArgs(
+        model="/tmp/model.gguf",
+        hf_config_path="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "/tmp/model.gguf"
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
 
 
 def test_register_skips_speculator_probe_for_gguf():
