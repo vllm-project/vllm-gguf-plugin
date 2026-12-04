@@ -110,6 +110,68 @@ def test_mixed_shards_keep_individual_upstream_storage_padding(monkeypatch):
         assert available >= shard.numel() + padding_bytes
 
 
+def test_a_bf16_shard_rides_in_the_byte_container(monkeypatch):
+    """A merged layer may hold a bf16 shard next to quantised byte shards.
+
+    Qwen4's QSA attention merges the bf16 indexer projection into ``qkv_proj``,
+    whose other shards are Q6_K bytes: one byte storage, each shard reinterpreted
+    at execution time through ``shard_dtype_map``.
+    """
+    from vllm_gguf_plugin.quantization.linear import GGUFLinearMethod
+    from vllm_gguf_plugin.quantization.params import GGUFWeightParameter
+
+    monkeypatch.setattr(
+        "vllm_gguf_plugin.quantization.params.get_tensor_model_parallel_rank",
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        "vllm_gguf_plugin.quantization.params.get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_rank",
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    quantised = torch.arange(2 * 144, dtype=torch.int32).to(torch.uint8).reshape(2, 144)
+    dense = torch.randn(3, 256, dtype=torch.bfloat16)
+    weight = GGUFWeightParameter(
+        data=torch.empty(0, dtype=torch.uint8),
+        weight_loader=lambda *args: None,
+        input_dim=1,
+        output_dim=0,
+        tensor_shape=(5, 256),
+    )
+    weight.data_container = [quantised, dense]
+    weight.shard_id = [0, 1]
+    weight.shard_id_map = {0: 0, 1: 1}
+    layer = torch.nn.Module()
+    layer.register_parameter("weight", weight)
+    layer.weight_type = SimpleNamespace(
+        weight_type=Q.Q6_K,
+        shard_weight_type={0: Q.Q6_K, 1: Q.BF16},
+    )
+
+    GGUFLinearMethod(None)._create_padded_weight_param(layer)
+
+    assert layer.weight.ndim == 1
+    assert layer.weight.dtype is torch.uint8
+    assert layer.weight.shard_dtype_map == {1: torch.bfloat16}
+    offset, rows, row_bytes = layer.weight.shard_storage_map[0]
+    got = layer.weight.narrow(0, offset, rows * row_bytes).view(rows, row_bytes)
+    torch.testing.assert_close(got, quantised)
+    offset, rows, row_bytes = layer.weight.shard_storage_map[1]
+    got = (
+        layer.weight.narrow(0, offset, rows * row_bytes)
+        .view(torch.bfloat16)
+        .view(rows, -1)
+    )
+    torch.testing.assert_close(got, dense)
+
+
 @cuda_mark
 @torch.inference_mode()
 def test_dense_upstream_matches_legacy_and_reference():

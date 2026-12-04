@@ -259,11 +259,12 @@ class GGUFLinearMethod(LinearMethodBase):
         if len(data_container) <= 1:
             return
 
-        dtypes = {data.dtype for data in data_container}
-        assert len(dtypes) == 1, ValueError(
-            f"Data container has mixed dtypes: {dtypes}"
-        )
-        dtype = next(iter(dtypes))
+        container_dtypes = {data.dtype for data in data_container}
+        # A merged layer can mix a quantised shard (uint8 packed bytes) with an
+        # unquantised one (the Qwen4 QSA indexer is bf16). Keep one byte storage
+        # and reinterpret each shard at execution time through ``shard_dtype_map``.
+        byte_containers = len(container_dtypes) > 1
+        dtype = torch.uint8 if byte_containers else next(iter(container_dtypes))
         ordered_shard_ids = _gguf_ordered_shard_ids(weight.shard_id)
         fallback_wtype = layer.weight_type.weight_type
         shard_weight_types = {
@@ -273,38 +274,45 @@ class GGUFLinearMethod(LinearMethodBase):
         mixed_types = len(set(shard_weight_types.values())) > 1
         shard_offset_map: dict[int | str, tuple[int, int, int]] = {}
         shard_storage_map: dict[int | str, tuple[int, int, int]] = {}
+        shard_dtype_map: dict[int | str, torch.dtype] = {}
 
-        if mixed_types:
+        if mixed_types or byte_containers:
             storage_size = 0
             current_row = 0
             for shard_id in ordered_shard_ids:
                 data = data_container[weight.shard_id_map[shard_id]]
-                rows, packed_row_size = data.shape
+                rows = data.shape[0]
+                nbytes = data.numel() * data.element_size()
+                row_bytes = nbytes // rows
                 shard_offset_map[shard_id] = (
                     current_row,
                     current_row + rows,
-                    packed_row_size,
+                    row_bytes,
                 )
                 shard_storage_map[shard_id] = (
                     storage_size,
                     rows,
-                    packed_row_size,
+                    row_bytes,
                 )
-                storage_size += data.numel()
-                if dtype == torch.uint8 and torch.version.hip is None:
+                if data.dtype is not dtype:
+                    shard_dtype_map[shard_id] = data.dtype
+                storage_size += nbytes
+                if data.dtype == torch.uint8 and torch.version.hip is None:
                     storage_size += upstream_storage_padding_bytes(
-                        shard_weight_types[shard_id], packed_row_size
+                        shard_weight_types[shard_id], row_bytes
                     )
                 current_row += rows
 
             padded_data = torch.zeros(storage_size, dtype=dtype, device=weight.device)
             for shard_id in ordered_shard_ids:
                 data = data_container[weight.shard_id_map[shard_id]]
-                storage_offset, rows, packed_row_size = shard_storage_map[shard_id]
-                shard_view = padded_data.narrow(
-                    0, storage_offset, rows * packed_row_size
-                ).view(rows, packed_row_size)
-                shard_view.copy_(data)
+                storage_offset, rows, row_bytes = shard_storage_map[shard_id]
+                raw = (
+                    data.reshape(-1)
+                    if data.dtype is dtype
+                    else data.contiguous().reshape(-1).view(dtype)
+                )
+                padded_data.narrow(0, storage_offset, raw.numel()).copy_(raw)
         else:
             padded_side = max(data.size(1) for data in data_container)
             concat_side = sum(data.size(0) for data in data_container)
@@ -348,6 +356,8 @@ class GGUFLinearMethod(LinearMethodBase):
         attrs = {"shard_offset_map": shard_offset_map}
         if shard_storage_map:
             attrs["shard_storage_map"] = shard_storage_map
+        if shard_dtype_map:
+            attrs["shard_dtype_map"] = shard_dtype_map
         set_weight_attrs(padded_param, attrs)
         weight.data_container.clear()
         weight.shard_id.clear()
@@ -403,12 +413,15 @@ class GGUFLinearMethod(LinearMethodBase):
         if shard_id:
             shard_id = ["q", "k", "v"] if "q" in shard_id else shard_id
             weight = layer.weight
+            shard_dtype_map = getattr(weight, "shard_dtype_map", None)
             fallback_wtype = layer.weight_type.weight_type
             shard_weight_types = [
                 layer.weight_type.shard_weight_type.get(idx, fallback_wtype)
                 for idx in shard_id
             ]
-            if len(set(shard_weight_types)) == 1:
+            # The one-call fast path is only valid when every shard shares the
+            # same storage dtype; a byte container holds bf16 shards too.
+            if len(set(shard_weight_types)) == 1 and not shard_dtype_map:
                 out = fused_mul_mat_gguf_op(x, weight, shard_weight_types[0])
                 if bias is not None:
                     out.add_(bias)
@@ -424,9 +437,15 @@ class GGUFLinearMethod(LinearMethodBase):
                     shard_weight = weight[start:end, :offset].contiguous()
                 else:
                     storage_offset, rows, packed_row_size = shard_storage_map[idx]
-                    shard_weight = weight.narrow(
+                    block = weight.narrow(
                         0, storage_offset, rows * packed_row_size
-                    ).view(rows, packed_row_size)
+                    )
+                    shard_dtype = (shard_dtype_map or {}).get(idx)
+                    shard_weight = (
+                        block.view(shard_dtype).view(rows, -1)
+                        if shard_dtype is not None
+                        else block.view(rows, packed_row_size)
+                    )
                 result.append(fused_mul_mat_gguf_op(x, shard_weight, weight_type))
             out = torch.cat(result, axis=1)
         else:
