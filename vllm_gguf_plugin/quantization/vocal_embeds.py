@@ -17,6 +17,11 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
+from ..kernel_support import (
+    QuantizationBackend,
+    QuantizationOperation,
+    supports,
+)
 from ..triton.dequantize.embedding_q4_k import ggml_embedding_q4_k_triton
 from ..triton.gemm.utils import GGML_TYPE_Q4_K
 from .linear import GGUFLinearMethod
@@ -92,7 +97,14 @@ def _apply_gguf_embedding(
 ) -> torch.Tensor:
     if weight_type in UNQUANTIZED_TYPES:
         return torch.embedding(weight, x)
-    if weight_type in DEQUANT_TYPES:
+    if weight_type in DEQUANT_TYPES or (
+        ops.cuda_dequantize_upstream_enabled()
+        and supports(
+            weight_type,
+            QuantizationBackend.UPSTREAM,
+            QuantizationOperation.DEQUANTIZE,
+        )
+    ):
         if (
             _USE_FUSED_Q4_K_EMBEDDING
             and torch.version.hip is None
@@ -102,7 +114,11 @@ def _apply_gguf_embedding(
             and weight.is_cuda
             and weight.is_contiguous()
         ):
-            round_to_half = ops._cuda_kernel_available("ggml_dequantize", weight_type)
+            # Round like the dequantize kernel the unfused path would select:
+            # only the legacy CUDA kernel computes in half precision.
+            round_to_half = ops.cuda_dequantize_kernel_mode() == "legacy" and (
+                ops._cuda_kernel_available("ggml_dequantize", weight_type)
+            )
             return ggml_embedding_q4_k_triton(
                 weight, x, hidden_size, dtype, round_to_half=round_to_half
             )
@@ -111,7 +127,7 @@ def _apply_gguf_embedding(
         assert hidden_size == weight.shape[1] // type_size * block_size
         quant = torch.index_select(weight, dim=0, index=x_flat)
         dequant = ops.ggml_dequantize(
-            quant, weight_type, hidden_size, x_flat.shape[0], dtype
+            quant, weight_type, x_flat.shape[0], hidden_size, dtype
         )
         return dequant.view(*x.shape, hidden_size)
     weight_type = WeightType(weight_type)
