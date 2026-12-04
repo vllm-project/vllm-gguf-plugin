@@ -64,6 +64,13 @@ def _fused_moe_gguf(
     if moe_mode in {"upstream", "auto"}:
         num_tokens = x.size(0)
         top_k = topk_ids.size(1)
+        # vLLM marks padding and skipped routes with expert id -1. The upstream
+        # kernels use the id as an expert offset, so a negative id reads one
+        # expert stack before the weights. Clamp the ids to a valid expert and
+        # drop the weight of those routes: they contribute zero.
+        skipped = topk_ids < 0
+        topk_ids = topk_ids.clamp_min(0)
+        topk_weights = topk_weights.masked_fill(skipped, 0)
         # Routing can be shared only for identical formats. Method decisions
         # remain per projection, so W2 can still select grouped/another method.
         alignment_cache = {} if weight_type == weight_type2 else None

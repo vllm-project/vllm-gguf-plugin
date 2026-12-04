@@ -565,7 +565,11 @@ def test_moe_vec_negative_expert_ids(
     cuda_graph: bool,
     dtype: torch.dtype,
     quant_type: GGMLQuantizationType,
+    monkeypatch,
 ):
+    # The per-row MMVQ selector is a legacy entry point; the upstream kernels
+    # expose the decision interface ops.ggml_moe instead.
+    monkeypatch.setenv("VLLM_GGUF_CUDA_MOE_KERNEL", "legacy")
     seed_everything(0)
     H, E = 1024, 16
 
