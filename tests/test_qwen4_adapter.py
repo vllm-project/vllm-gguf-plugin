@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -23,7 +24,8 @@ if importlib.util.find_spec("vllm.transformers_utils.configs.qwen3_5") is None:
 from vllm_gguf_plugin.weights_adapter import qwen4 as qwen4_module
 from vllm_gguf_plugin.weights_adapter.qwen4 import (
     Qwen4GGUFAdapter,
-    _to_fp8_ple_table,
+    _ple_shard_views,
+    _write_ple_fp8_shards,
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "qwen4_gguf_tensor_names.txt"
@@ -81,7 +83,7 @@ def test_qwen4_name_map_covers_all_published_tensors(monkeypatch):
     assert name_map["token_embd.weight"] == "model.embed_tokens.weight"
     assert (
         name_map["per_layer_token_embd.weight"]
-        == "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+        == "model.layers.1.ple.ple_embedding.ngram_embedding.pending.weight"
     )
     assert (
         name_map["blk.3.indexer.q_proj.weight"]
@@ -152,12 +154,20 @@ def test_qwen4_transform_fuses_indexer_qk():
     )
 
 
-def test_qwen4_ple_table_becomes_fp8_with_global_scale():
-    weight = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
-    table, scale = _to_fp8_ple_table(weight, weight_type=None)
-    assert table.shape == (4, 128)
-    assert table.dtype == torch.float8_e4m3fn
-    assert scale.item() == 1.0
+def test_qwen4_ple_table_becomes_fp8_shards(tmp_path):
+    config = _text_config(split_ngram_parts=4)
+    weight = torch.arange(8 * 128, dtype=torch.float16).reshape(8, 128)
+    path, spans, shard_size = _write_ple_fp8_shards(weight, None, config)
+    try:
+        assert shard_size == 2
+        assert spans == [(0, 2), (2, 4), (4, 6), (6, 8)]
+        shards = dict(_ple_shard_views(path, spans, 128))
+        assert sorted(shards) == [0, 1, 2, 3]
+        assert all(shard.shape == (2, 128) for shard in shards.values())
+        assert all(shard.dtype == torch.float8_e4m3fn for shard in shards.values())
+        assert os.path.getsize(path) == 8 * 128
+    finally:
+        os.remove(path)
 
 
 def test_qwen4_splits_hyper_connection_down_and_inject():

@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import gguf
+import numpy as np
 import torch
 from vllm.logger import init_logger
 
@@ -23,8 +25,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Qwen4-35B-A3B is published as `qwen4_moe`; vLLM's text-only model class is
-# `Qwen4ExpForCausalLM` (the same class used by Qwen3.8-Flash-Next).
+# Qwen4-35B-A3B is published as `qwen4_moe`; vLLM maps that architecture to
+# `Qwen4ExpForConditionalGeneration` (the same implementation used by
+# Qwen3.8-Flash-Next).  The GGUF is language-only, so `language_model_only` is
+# set in patch_hf_config.
 QWEN4_MODEL_TYPES = (
     "qwen4_moe",
     "qwen4_moe_text",
@@ -42,10 +46,11 @@ _TOP_LEVEL = {
     ),
     "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
     "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight",
-    # The GGUF stores the full PLE table in the second shard; vLLM keeps one
-    # FP8 embedding parameter (the HF checkpoint stores it as 128 shards).
+    # The GGUF stores the full PLE table in the second shard.  It is too
+    # large to materialise as FP8 in memory next to the pinned PLE weight, so
+    # transform_weights rewrites it as 128 file-backed FP8 shards.
     "per_layer_token_embd.weight": (
-        "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+        "model.layers.1.ple.ple_embedding.ngram_embedding.pending.weight"
     ),
 }
 
@@ -103,7 +108,8 @@ _LAYER_RULES = tuple(
 )
 _LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 
-_PLE_WEIGHT_SUFFIX = "ple.ple_embedding.ngram_embedding.weight"
+_PLE_PENDING_SUFFIX = "ple.ple_embedding.ngram_embedding.pending.weight"
+_PLE_WEIGHT_SUFFIX = "ple.ple_embedding.ngram_embedding"
 _PLE_SCALE_SUFFIX = "ple.ple_embedding.ngram_embedding.weight_scale"
 
 
@@ -130,43 +136,87 @@ def _map_layer_tensor(layer: int, name: str) -> str | None:
     return None
 
 
-def _to_fp8_ple_table(
+def _write_ple_fp8_shards(
     weight: torch.Tensor,
     weight_type: int | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert Qwen4's full GGUF n-gram table to vLLM's FP8 PLE layout.
+    text_config: PretrainedConfig,
+) -> tuple[str, list[tuple[int, int]], int]:
+    """Rewrite the GGUF PLE table into file-backed FP8 shards.
 
-    vLLM stores the Qwen4 PLE table as one FP8 ``[vocab, head_dim]`` parameter.
-    The GGUF reader has already reversed the stored dimensions, so the tensor
-    arrives as ``[vocab, head_dim]``.  The table is ~20.5B values, so
-    dequantize it in row chunks instead of materialising a float32 copy.
+    vLLM's PLE loader accepts the same ``shard_<i>.weight`` names as the HF
+    checkpoint.  Writing the FP8 data to a temporary file lets the caller map
+    the shards instead of holding a second 20.5 GB tensor in host memory.
     """
     raw = weight.detach().cpu()
     if raw.ndim != 2:
         raise ValueError(f"Unexpected Qwen4 PLE table shape {tuple(raw.shape)}")
     vocab, dim = raw.shape
+    parts = int(getattr(text_config, "split_ngram_parts", 128))
+    if parts <= 0:
+        raise ValueError(f"Invalid Qwen4 split_ngram_parts {parts}")
+    shard_size = (vocab + parts - 1) // parts
+
+    with tempfile.NamedTemporaryFile(
+        prefix="qwen4-ple-", suffix=".fp8", delete=False
+    ) as tmp:
+        path = tmp.name
+    out = np.memmap(path, dtype=np.uint8, mode="w+", shape=(vocab, dim))
+    raw_np = raw.numpy()
     if weight_type is None:
-        return raw.to(torch.float8_e4m3fn), torch.tensor(1.0)
+        for start in range(0, vocab, shard_size):
+            end = min(start + shard_size, vocab)
+            block = torch.from_numpy(raw_np[start:end]).to(torch.float8_e4m3fn)
+            out[start:end] = block.view(torch.uint8).numpy()
+        out.flush()
+        del out
+        return (
+            path,
+            [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
+            shard_size,
+        )
+
     qtype = gguf.GGMLQuantizationType(weight_type)
     if qtype.name in ("F32", "F16", "BF16"):
-        return raw.to(torch.float8_e4m3fn), torch.tensor(1.0)
+        for start in range(0, vocab, shard_size):
+            end = min(start + shard_size, vocab)
+            block = torch.from_numpy(raw_np[start:end]).to(torch.float8_e4m3fn)
+            out[start:end] = block.view(torch.uint8).numpy()
+        out.flush()
+        del out
+        return (
+            path,
+            [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
+            shard_size,
+        )
+
     block_size, _ = gguf.GGML_QUANT_SIZES[qtype]
     if dim % block_size:
         raise ValueError(
             f"Qwen4 PLE row width {dim} is not aligned to GGML block size {block_size}"
         )
-    # 1M rows is ~512 MiB of float32 workspace and ~128 MiB of FP8 output.
     chunk = 1 << 20
-    out = torch.empty((vocab, dim), dtype=torch.float8_e4m3fn)
-    raw_np = raw.numpy()
     for start in range(0, vocab, chunk):
         end = min(start + chunk, vocab)
         flat = raw_np[start:end].reshape(-1)
         block = torch.from_numpy(
             gguf.quants.dequantize(flat, qtype).reshape(end - start, dim)
         )
-        out[start:end] = block.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return out, torch.tensor(1.0)
+        fp8 = block.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
+        out[start:end] = fp8.view(torch.uint8).numpy()
+    out.flush()
+    del out
+    return (
+        path,
+        [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
+        shard_size,
+    )
+
+
+def _ple_shard_views(path: str, spans: list[tuple[int, int]], dim: int):
+    data = np.memmap(path, dtype=np.uint8, mode="r+", shape=(spans[-1][1], dim))
+    for index, (start, end) in enumerate(spans):
+        view = torch.from_numpy(data[start:end]).view(torch.float8_e4m3fn)
+        yield index, view
 
 
 def _dequantize_gguf_weight(
@@ -320,7 +370,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             for name, weight in weights:
                 if name.endswith(".weight_type"):
                     quantized_bases.add(name.removesuffix(".weight_type"))
-                    if _PLE_WEIGHT_SUFFIX in name:
+                    if _PLE_PENDING_SUFFIX in name:
                         # The FP8 PLE parameter has no GGUF weight_type slot;
                         # keep the value for the table conversion below.
                         ple_weight_type = int(weight.item())
@@ -330,10 +380,20 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                             weight.item()
                         )
                         continue
-                if _PLE_WEIGHT_SUFFIX in name:
-                    table, scale = _to_fp8_ple_table(weight, ple_weight_type)
-                    yield name, table
-                    yield name.replace(".weight", ".weight_scale"), scale
+                if _PLE_PENDING_SUFFIX in name:
+                    path, spans, shard_size = _write_ple_fp8_shards(
+                        weight, ple_weight_type, text_config
+                    )
+                    logger.info(
+                        "Qwen4 PLE table written to %s as %d FP8 shards of %d rows",
+                        path,
+                        len(spans),
+                        shard_size,
+                    )
+                    prefix = name.removesuffix("pending.weight")
+                    for index, view in _ple_shard_views(path, spans, weight.shape[1]):
+                        yield f"{prefix}shard_{index}.weight", view
+                    yield prefix + "weight_scale", torch.tensor(1.0)
                     continue
                 if (
                     "hyper_connection" in name
