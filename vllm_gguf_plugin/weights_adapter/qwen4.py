@@ -228,15 +228,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
     # Keep the QSA indexer separate from the quantized q/k/v projection.  The
     # fused Qwen4 QSA linear would otherwise mix uint8 q/k/v shards with a
     # BF16 indexer shard in one MergedColumnParallelLinear.
-    extra_unquantized_modules = (
-        "indexer",
-        "self_attn.indexer",
-        "self_attn.o_proj",
-        "linear_attn.out_proj",
-        "shared_expert.down_proj",
-        "lm_head",
-        "embed_tokens",
-    )
+    extra_unquantized_modules = ("indexer", "self_attn.indexer")
 
     @classmethod
     def matches(cls, config) -> bool:
@@ -270,7 +262,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
     ) -> dict[str, str]:
         names = sorted(get_gguf_tensor_names(files.all_files))
         text_config = model_config.hf_config.get_text_config()
-        has_ple = bool(getattr(text_config, "ple_layer_ids", None))
+        ple_layer_ids = getattr(text_config, "ple_layer_ids", None)
+        # Qwen4-35B has PLE by default; only skip it when the config explicitly
+        # disables it.
+        has_ple = ple_layer_ids is None or bool(ple_layer_ids)
         name_map: dict[str, str] = {}
         unmapped: list[str] = []
         for name in names:
@@ -371,7 +366,6 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             indexer_k_type: int | None = None
             ple_weight_type: int | None = None
             hc_weight_types: dict[str, int] = {}
-            bf16_types: dict[str, int] = {}
             for name, weight in weights:
                 if name.endswith(".weight_type"):
                     # The GGUF iterator derives the type name with a global
@@ -408,15 +402,6 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     if "hyper_connection" in name:
                         hc_weight_types[base] = int(weight.item())
                         continue
-                    if (
-                        name.endswith("o_proj.weight_type")
-                        or name.endswith("linear_attn.out_proj.weight_type")
-                        or name.endswith("shared_expert.down_proj.weight_type")
-                        or name.endswith("lm_head.weight_type")
-                        or name.endswith("embed_tokens.weight_type")
-                    ):
-                        bf16_types[base] = int(weight.item())
-                        continue
                 if _PLE_PENDING_SUFFIX in name:
                     path, spans, shard_size, dim = _write_ple_fp8_shards(
                         weight, ple_weight_type, text_config
@@ -431,18 +416,6 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     for index, view in _ple_shard_views(path, spans, dim):
                         yield f"{prefix}shard_{index}.weight", view
                     yield prefix + "weight_scale", torch.tensor(1.0)
-                    continue
-                if (
-                    name.endswith("o_proj.weight")
-                    or name.endswith("linear_attn.out_proj.weight")
-                    or name.endswith("shared_expert.down_proj.weight")
-                    or name.endswith("lm_head.weight")
-                    or name.endswith("embed_tokens.weight")
-                ):
-                    bf16_type = bf16_types.pop(name.removesuffix(".weight"), None)
-                    if bf16_type is not None:
-                        weight = _dequantize_gguf_weight(weight, bf16_type)
-                    yield name, weight
                     continue
                 if (
                     "hyper_connection" in name
