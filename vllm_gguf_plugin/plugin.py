@@ -7,6 +7,7 @@ import vllm.engine.arg_utils as arg_utils_module
 import vllm.transformers_utils.config as config_module
 from vllm.config.load import LoadConfig
 from vllm.engine.arg_utils import EngineArgs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.model_loader import (
     _LOAD_FORMAT_TO_MODEL_LOADER,
@@ -20,6 +21,8 @@ from .gguf_utils import check_gguf_file, is_gguf, is_remote_gguf, split_remote_g
 from .loader import GGUFModelLoader
 from .quantization import DiffusionGGUFConfig, GGUFConfig
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
+
+logger = init_logger(__name__)
 
 OOTGGUFConfig = GGUFConfig
 OOTGGUFModelLoader = GGUFModelLoader
@@ -48,6 +51,31 @@ def _get_gguf_config_source(
     return model
 
 
+def _check_local_gguf_config_bundle(gguf_model: str) -> None:
+    """Fail fast when a local GGUF file has no config bundle to serve from.
+
+    Only the offline-decidable case is checked: the GGUF file's own
+    directory has no ``config.json`` and no ``--hf-config-path`` or
+    ``--tokenizer`` was given, so config loading would fail much later
+    with an unrelated error. Explicit ``--hf-config-path`` setups are
+    never rejected: pointing at the original model repo is the supported
+    remedy when the GGUF directory does not carry the config files.
+    """
+    if not check_gguf_file(gguf_model):
+        return
+    model_dir = Path(gguf_model).parent
+    if (model_dir / "config.json").is_file():
+        return
+    raise ValueError(
+        f"No config.json next to the GGUF file {gguf_model}. vLLM serves a"
+        " GGUF model from the original model's Hugging Face config and"
+        " tokenizer files. Place the original model's config.json (and"
+        " tokenizer / chat-template files) in the same directory as the"
+        " GGUF file, or point at the original model with --hf-config-path,"
+        " e.g. --hf-config-path Qwen/Qwen3-0.6B."
+    )
+
+
 def _patch_engine_args() -> None:
     if getattr(EngineArgs, "_gguf_create_model_config_patched", False):
         return
@@ -68,11 +96,33 @@ def _patch_engine_args() -> None:
                 self.model_weights = gguf_model
             if self.served_model_name is None:
                 self.served_model_name = [gguf_model]
-            self.model = _get_gguf_config_source(
+            # Preserve original GGUF path for config_parser vision stripping
+            # (the HF config is resolved from the config source, not the GGUF)
+            import vllm_gguf_plugin.config_parser as _cp_mod
+            _cp_mod._last_gguf_path = str(gguf_model)
+            config_source = _get_gguf_config_source(
                 gguf_model,
                 self.tokenizer if isinstance(self.tokenizer, str) else None,
                 self.hf_config_path,
             )
+            explicit_config_source = self.hf_config_path is not None or (
+                isinstance(self.tokenizer, str)
+                and not _is_gguf_reference(self.tokenizer)
+            )
+            if not explicit_config_source:
+                _check_local_gguf_config_bundle(gguf_model)
+            # ModelConfig resolves the HF config and the generation config
+            # from `hf_config_path` in preference to `model`, and the
+            # tokenizer would otherwise default to the GGUF file itself.
+            if self.hf_config_path is None:
+                self.hf_config_path = config_source
+            if self.tokenizer is None or _is_gguf_reference(self.tokenizer):
+                self.tokenizer = config_source
+            # ModelConfig validates `model` as a Hugging Face repo id, which a
+            # GGUF file path is not. The weights are read from `model_weights`;
+            # name them here so the startup log still shows what is served.
+            logger.info("Serving GGUF weights %s (config: %s)", gguf_model, config_source)
+            self.model = config_source
         return original_create_model_config(self, *args, **kwargs)
 
     EngineArgs.create_model_config = create_model_config
@@ -86,15 +136,43 @@ def _patch_engine_args() -> None:
         if self.speculative_config is not None:
             configured_model = configured_model or self.speculative_config.get("model")
 
-        config = original_create_speculative_config(self, *args, **kwargs)
+        # A standalone MTP GGUF has draft weights but no Hugging Face config.
+        # Build the draft config from the target's config, then point its
+        # weights at the explicit GGUF file. The MTP adapter loads only nextn.
+        explicit_gguf_draft = (
+            configured_model is not None
+            and _is_gguf_reference(configured_model)
+            and _is_gguf_reference(self.model_weights)
+            and self.speculative_config is not None
+            and self.speculative_config.get("method") == "mtp"
+        )
+        if explicit_gguf_draft:
+            target_model_config = args[0] if args else kwargs["target_model_config"]
+            saved_spec_model = self.spec_model
+            saved_spec_config = self.speculative_config
+            self.spec_model = None
+            self.speculative_config = {
+                **saved_spec_config,
+                "model": target_model_config.model,
+                "quantization": "gguf",
+            }
+            try:
+                config = original_create_speculative_config(self, *args, **kwargs)
+            finally:
+                self.spec_model = saved_spec_model
+                self.speculative_config = saved_spec_config
+        else:
+            config = original_create_speculative_config(self, *args, **kwargs)
         gguf_model = self.model_weights
         if (
             config is not None
             and config.method == "mtp"
-            and configured_model is None
             and _is_gguf_reference(gguf_model)
         ):
-            config.draft_model_config.model_weights = gguf_model
+            if configured_model is None:
+                config.draft_model_config.model_weights = gguf_model
+            elif explicit_gguf_draft:
+                config.draft_model_config.model_weights = configured_model
         return config
 
     EngineArgs.create_speculative_config = create_speculative_config
