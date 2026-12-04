@@ -66,9 +66,7 @@ def test_qwen4_adapter_matches_qwen4_model_types():
     for model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"):
         assert Qwen4GGUFAdapter.matches(_config(model_type))
     assert not Qwen4GGUFAdapter.matches(_config("qwen3_moe"))
-    assert (
-        Qwen4GGUFAdapter.architecture(_config()) == "Qwen4ExpForConditionalGeneration"
-    )
+    assert Qwen4GGUFAdapter.architecture(_config()) == "Qwen4ExpForCausalLM"
 
 
 def test_qwen4_name_map_covers_all_published_tensors(monkeypatch):
@@ -88,6 +86,14 @@ def test_qwen4_name_map_covers_all_published_tensors(monkeypatch):
     assert (
         name_map["blk.3.indexer.q_proj.weight"]
         == "model.layers.3.self_attn.indexer.index_qk_proj.q"
+    )
+    assert (
+        name_map["blk.0.attn_qkv_gate.weight"]
+        == "model.layers.0.linear_attn.in_proj_qkvz.weight"
+    )
+    assert (
+        name_map["blk.0.ssm_beta_alpha.weight"]
+        == "model.layers.0.linear_attn.in_proj_ba.weight"
     )
     assert (
         name_map["blk.0.hc_attn_down_inject.weight"]
@@ -157,11 +163,12 @@ def test_qwen4_transform_fuses_indexer_qk():
 def test_qwen4_ple_table_becomes_fp8_shards(tmp_path):
     config = _text_config(split_ngram_parts=4)
     weight = torch.arange(8 * 128, dtype=torch.float16).reshape(8, 128)
-    path, spans, shard_size = _write_ple_fp8_shards(weight, None, config)
+    path, spans, shard_size, dim = _write_ple_fp8_shards(weight, None, config)
     try:
         assert shard_size == 2
+        assert dim == 128
         assert spans == [(0, 2), (2, 4), (4, 6), (6, 8)]
-        shards = dict(_ple_shard_views(path, spans, 128))
+        shards = dict(_ple_shard_views(path, spans, dim))
         assert sorted(shards) == [0, 1, 2, 3]
         assert all(shard.shape == (2, 128) for shard in shards.values())
         assert all(shard.dtype == torch.float8_e4m3fn for shard in shards.values())

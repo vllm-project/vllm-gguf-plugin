@@ -35,7 +35,7 @@ QWEN4_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_exp_text",
 )
-QWEN4_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+QWEN4_ARCHITECTURE = "Qwen4ExpForCausalLM"
 
 _TOP_LEVEL = {
     "token_embd.weight": "model.embed_tokens.weight",
@@ -58,8 +58,8 @@ _TOP_LEVEL = {
 # names here makes the split explicit and avoids two source tensors writing
 # the same destination name.
 _LAYER_RULES: tuple[tuple[str, str], ...] = (
-    ("attn_qkv_gate.weight", "linear_attn.in_proj_qkvz"),
-    ("ssm_beta_alpha.weight", "linear_attn.in_proj_ba"),
+    ("attn_qkv_gate.weight", "linear_attn.in_proj_qkvz.weight"),
+    ("ssm_beta_alpha.weight", "linear_attn.in_proj_ba.weight"),
     ("ssm_a", "linear_attn.A_log"),
     ("ssm_dt.bias", "linear_attn.dt_bias"),
     ("ssm_conv1d.weight", "linear_attn.conv1d.weight"),
@@ -140,7 +140,7 @@ def _write_ple_fp8_shards(
     weight: torch.Tensor,
     weight_type: int | None,
     text_config: PretrainedConfig,
-) -> tuple[str, list[tuple[int, int]], int]:
+) -> tuple[str, list[tuple[int, int]], int, int]:
     """Rewrite the GGUF PLE table into file-backed FP8 shards.
 
     vLLM's PLE loader accepts the same ``shard_<i>.weight`` names as the HF
@@ -150,11 +150,15 @@ def _write_ple_fp8_shards(
     raw = weight.detach().cpu()
     if raw.ndim != 2:
         raise ValueError(f"Unexpected Qwen4 PLE table shape {tuple(raw.shape)}")
-    vocab, dim = raw.shape
+    vocab, packed = raw.shape
     parts = int(getattr(text_config, "split_ngram_parts", 128))
     if parts <= 0:
         raise ValueError(f"Invalid Qwen4 split_ngram_parts {parts}")
     shard_size = (vocab + parts - 1) // parts
+
+    qtype = gguf.GGMLQuantizationType(weight_type) if weight_type is not None else None
+    quantized = qtype is not None and qtype.name not in ("F32", "F16", "BF16")
+    dim = _logical_width(raw, qtype) if quantized else packed
 
     with tempfile.NamedTemporaryFile(
         prefix="qwen4-ple-", suffix=".fp8", delete=False
@@ -162,54 +166,22 @@ def _write_ple_fp8_shards(
         path = tmp.name
     out = np.memmap(path, dtype=np.uint8, mode="w+", shape=(vocab, dim))
     raw_np = raw.numpy()
-    if weight_type is None:
-        for start in range(0, vocab, shard_size):
-            end = min(start + shard_size, vocab)
-            block = torch.from_numpy(raw_np[start:end]).to(torch.float8_e4m3fn)
-            out[start:end] = block.view(torch.uint8).numpy()
-        out.flush()
-        del out
-        return (
-            path,
-            [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
-            shard_size,
-        )
-
-    qtype = gguf.GGMLQuantizationType(weight_type)
-    if qtype.name in ("F32", "F16", "BF16"):
-        for start in range(0, vocab, shard_size):
-            end = min(start + shard_size, vocab)
-            block = torch.from_numpy(raw_np[start:end]).to(torch.float8_e4m3fn)
-            out[start:end] = block.view(torch.uint8).numpy()
-        out.flush()
-        del out
-        return (
-            path,
-            [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
-            shard_size,
-        )
-
-    block_size, _ = gguf.GGML_QUANT_SIZES[qtype]
-    if dim % block_size:
-        raise ValueError(
-            f"Qwen4 PLE row width {dim} is not aligned to GGML block size {block_size}"
-        )
     chunk = 1 << 20
     for start in range(0, vocab, chunk):
         end = min(start + chunk, vocab)
-        flat = raw_np[start:end].reshape(-1)
-        block = torch.from_numpy(
-            gguf.quants.dequantize(flat, qtype).reshape(end - start, dim)
-        )
+        if quantized:
+            flat = raw_np[start:end].reshape(-1)
+            block = torch.from_numpy(
+                gguf.quants.dequantize(flat, qtype).reshape(end - start, dim)
+            )
+        else:
+            block = torch.from_numpy(raw_np[start:end])
         fp8 = block.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
         out[start:end] = fp8.view(torch.uint8).numpy()
     out.flush()
     del out
-    return (
-        path,
-        [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)],
-        shard_size,
-    )
+    spans = [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)]
+    return path, spans, shard_size, dim
 
 
 def _ple_shard_views(path: str, spans: list[tuple[int, int]], dim: int):
@@ -217,6 +189,21 @@ def _ple_shard_views(path: str, spans: list[tuple[int, int]], dim: int):
     for index, (start, end) in enumerate(spans):
         view = torch.from_numpy(data[start:end]).view(torch.float8_e4m3fn)
         yield index, view
+
+
+def _logical_width(weight: torch.Tensor, qtype: gguf.GGMLQuantizationType) -> int:
+    """Return the logical last-dimension width of a GGUF tensor.
+
+    GGUFReader exposes quantized tensors as packed bytes.  A Q5_K row of 8192
+    values is e.g. 8704 bytes; the model expects 8192.
+    """
+    block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+    packed = int(weight.shape[-1])
+    if packed % type_size:
+        raise ValueError(
+            f"GGUF packed row width {packed} is not divisible by type size {type_size}"
+        )
+    return packed // type_size * block_size
 
 
 def _dequantize_gguf_weight(
@@ -227,15 +214,12 @@ def _dequantize_gguf_weight(
     qtype = gguf.GGMLQuantizationType(weight_type)
     if qtype.name in ("F32", "F16", "BF16"):
         return weight.to(torch.bfloat16)
-    block_size, _ = gguf.GGML_QUANT_SIZES[qtype]
-    if weight.shape[-1] % block_size:
-        raise ValueError(
-            f"GGUF row width {weight.shape[-1]} is not aligned to block size "
-            f"{block_size}"
-        )
+    width = _logical_width(weight, qtype)
     flat = weight.reshape(-1).numpy()
     dequant = gguf.quants.dequantize(flat, qtype)
-    return torch.from_numpy(dequant.reshape(weight.shape)).to(torch.bfloat16)
+    return torch.from_numpy(dequant.reshape(*weight.shape[:-1], width)).to(
+        torch.bfloat16
+    )
 
 
 class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
@@ -365,23 +349,61 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         def transformed() -> Iterable[GGUFWeight]:
             quantized_bases: set[str] = set()
             indexer_q: torch.Tensor | None = None
+            indexer_k: torch.Tensor | None = None
+            indexer_q_type: int | None = None
+            indexer_k_type: int | None = None
             ple_weight_type: int | None = None
             hc_weight_types: dict[str, int] = {}
             for name, weight in weights:
                 if name.endswith(".weight_type"):
-                    quantized_bases.add(name.removesuffix(".weight_type"))
-                    if _PLE_PENDING_SUFFIX in name:
+                    # The GGUF iterator derives the type name with a global
+                    # `replace("weight", "weight_type")`, which also rewrites
+                    # Qwen4 names such as `input_mix_weight_down...`.  Undo
+                    # that before using the name as a key.
+                    base = name.removesuffix(".weight_type").replace(
+                        "weight_type", "weight"
+                    )
+                    quantized_bases.add(base)
+                    if name.endswith("in_proj_ba.weight_type"):
+                        prefix = name.removesuffix("in_proj_ba.weight_type")
+                        wtype = int(weight.item())
+                        yield prefix + "in_proj_b.weight_type", torch.tensor(wtype)
+                        yield prefix + "in_proj_a.weight_type", torch.tensor(wtype)
+                        continue
+                    if name.endswith("in_proj_qkvz.weight_type"):
+                        prefix = name.removesuffix("in_proj_qkvz.weight_type")
+                        wtype = int(weight.item())
+                        yield prefix + "in_proj_qkv.weight_type", torch.tensor(wtype)
+                        yield prefix + "in_proj_z.weight_type", torch.tensor(wtype)
+                        continue
+                    if name.endswith("index_qk_proj.q.weight_type"):
+                        indexer_q_type = int(weight.item())
+                        if indexer_k_type is not None:
+                            yield (
+                                name.removesuffix("index_qk_proj.q.weight_type")
+                                + "index_qk_proj.weight_type",
+                                torch.tensor(indexer_q_type),
+                            )
+                        continue
+                    if name.endswith("index_qk_proj.k.weight_type"):
+                        indexer_k_type = int(weight.item())
+                        if indexer_q_type is not None:
+                            yield (
+                                name.removesuffix("index_qk_proj.k.weight_type")
+                                + "index_qk_proj.weight_type",
+                                torch.tensor(indexer_q_type),
+                            )
+                        continue
+                    if "ngram_embedding.pending" in name:
                         # The FP8 PLE parameter has no GGUF weight_type slot;
                         # keep the value for the table conversion below.
                         ple_weight_type = int(weight.item())
                         continue
                     if "hyper_connection" in name:
-                        hc_weight_types[name.removesuffix(".weight_type")] = int(
-                            weight.item()
-                        )
+                        hc_weight_types[base] = int(weight.item())
                         continue
                 if _PLE_PENDING_SUFFIX in name:
-                    path, spans, shard_size = _write_ple_fp8_shards(
+                    path, spans, shard_size, dim = _write_ple_fp8_shards(
                         weight, ple_weight_type, text_config
                     )
                     logger.info(
@@ -391,7 +413,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                         shard_size,
                     )
                     prefix = name.removesuffix("pending.weight")
-                    for index, view in _ple_shard_views(path, spans, weight.shape[1]):
+                    for index, view in _ple_shard_views(path, spans, dim):
                         yield f"{prefix}shard_{index}.weight", view
                     yield prefix + "weight_scale", torch.tensor(1.0)
                     continue
@@ -400,7 +422,7 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     and name.endswith(".weight")
                     and "hc_norm" not in name
                 ):
-                    hc_type = hc_weight_types.pop(name, None)
+                    hc_type = hc_weight_types.pop(name.removesuffix(".weight"), None)
                     if hc_type is not None:
                         weight = _dequantize_gguf_weight(weight, hc_type)
                     if name.endswith("input_mix_weight_down_block_inject.weight"):
@@ -417,13 +439,17 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     continue
                 if name.endswith("index_qk_proj.q"):
                     indexer_q = weight
+                    if indexer_k is not None:
+                        fused = torch.cat([weight, indexer_k], dim=0)
+                        yield name.removesuffix(".q") + ".weight", fused
+                        indexer_q = indexer_k = None
                     continue
                 if name.endswith("index_qk_proj.k"):
-                    if indexer_q is None:
-                        raise ValueError("Qwen4 GGUF indexer K arrived before Q")
-                    fused = torch.cat([indexer_q, weight], dim=0)
-                    yield name.removesuffix(".k") + ".weight", fused
-                    indexer_q = None
+                    indexer_k = weight
+                    if indexer_q is not None:
+                        fused = torch.cat([indexer_q, weight], dim=0)
+                        yield name.removesuffix(".k") + ".weight", fused
+                        indexer_q = indexer_k = None
                     continue
                 if name.endswith("in_proj_qkvz.weight"):
                     num_key_heads = int(text_config.linear_num_key_heads)
@@ -454,10 +480,8 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 if name.endswith(".A_log"):
                     yield name, torch.log(-weight)
                     continue
-                if (
-                    name.endswith("norm.weight")
-                    and not name.endswith("linear_attn.norm.weight")
-                    and ".ple.norm_" not in name
+                if name.endswith("norm.weight") and not name.endswith(
+                    "linear_attn.norm.weight"
                 ):
                     yield name, weight - 1
                     continue
