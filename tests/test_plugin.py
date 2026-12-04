@@ -303,9 +303,11 @@ def test_register_sets_engine_args_for_gguf_model(monkeypatch):
     engine_args.create_model_config()
 
     assert captured["config_format"] == "gguf"
-    # The GGUF reference stays in `model` so startup logs name the served
-    # weights; the config/tokenizer source moves to `hf_config_path`.
-    assert captured["model"] == "/tmp/model.gguf"
+    # ModelConfig validates `model` as a Hugging Face repo id, which a GGUF
+    # file path is not; the weights travel in `model_weights` and `model`
+    # names the config source. The GGUF reference stays visible through
+    # `model_weights` and the startup log line.
+    assert captured["model"] == "/tmp/tokenizer"
     assert captured["hf_config_path"] == "/tmp/tokenizer"
     assert captured["tokenizer"] == "/tmp/tokenizer"
     assert captured["model_weights"] == "/tmp/model.gguf"
@@ -329,7 +331,7 @@ def test_local_gguf_model_reference_is_preserved(monkeypatch, tmp_path):
 
     engine_args.create_model_config()
 
-    assert captured["model"] == str(gguf_path)
+    assert captured["model"] == str(tmp_path)
     assert captured["hf_config_path"] == str(tmp_path)
     assert captured["tokenizer"] == str(tmp_path)
     assert captured["model_weights"] == str(gguf_path)
@@ -370,7 +372,7 @@ def test_local_gguf_missing_config_ok_with_explicit_hf_config_path(
 
     engine_args.create_model_config()
 
-    assert captured["model"] == str(gguf_path)
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
     assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
 
 
@@ -392,7 +394,7 @@ def test_local_gguf_missing_config_ok_with_explicit_tokenizer(monkeypatch, tmp_p
 
     engine_args.create_model_config()
 
-    assert captured["model"] == str(gguf_path)
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
     assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
 
 
@@ -409,7 +411,7 @@ def test_remote_gguf_reference_is_preserved(monkeypatch):
 
     engine_args.create_model_config()
 
-    assert captured["model"] == "Qwen/Qwen3-0.6B-GGUF:Q8_0"
+    assert captured["model"] == "Qwen/Qwen3-0.6B-GGUF"
     assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B-GGUF"
     assert captured["tokenizer"] == "Qwen/Qwen3-0.6B-GGUF"
 
@@ -430,7 +432,7 @@ def test_explicit_hf_config_path_is_kept_for_gguf_model(monkeypatch):
 
     engine_args.create_model_config()
 
-    assert captured["model"] == "/tmp/model.gguf"
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
     assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
     assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
 
