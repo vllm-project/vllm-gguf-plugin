@@ -38,8 +38,9 @@ void run_upstream_dequantize(const Tensor& W, Tensor& output, int64_t type,
           stream);
 }
 
-ScalarType blas_compute_dtype(
-    int cc, std::optional<ScalarType> floating = std::nullopt) {
+ScalarType blas_compute_dtype(int cc,
+                              std::optional<ScalarType> floating = std::nullopt,
+                              bool* half_accumulation = nullptr) {
   ScalarType dtype = floating.value_or(
       fast_fp16_hardware_available(cc) ? ScalarType::Half : ScalarType::Float);
   if (floating && dtype == ScalarType::BFloat16 && cc < GGML_CUDA_CC_AMPERE)
@@ -53,6 +54,7 @@ ScalarType blas_compute_dtype(
       dtype = ScalarType::Float;
     } else if (name == "f16" || name == "fp16") {
       dtype = ScalarType::Half;
+      if (half_accumulation) *half_accumulation = true;
     } else if (name == "bf16") {
       dtype = ScalarType::BFloat16;
     } else {
@@ -96,8 +98,10 @@ Tensor run_upstream_blas(const Tensor& W, const Tensor& X, int64_t type,
   const cudaStream_t stream = current_stream(device_index);
   const int cc = ggml_cuda_info().devices[device_index].cc;
   const bool floating = is_upstream_float_type(type);
+  bool half_accumulation = false;
   const ScalarType compute_dtype = blas_compute_dtype(
-      cc, floating ? std::optional<ScalarType>(W.scalar_type()) : std::nullopt);
+      cc, floating ? std::optional<ScalarType>(W.scalar_type()) : std::nullopt,
+      &half_accumulation);
   const int64_t batch = X.size(0);
   STD_TORCH_CHECK(type != GGML_TYPE_MXFP4 || k % 256 == 0,
                   "upstream MXFP4 cuBLAS requires K aligned to 256 values");
@@ -128,7 +132,8 @@ Tensor run_upstream_blas(const Tensor& W, const Tensor& X, int64_t type,
     activation = converted.data_ptr();
   }
   const bool half_result =
-      compute_dtype == ScalarType::Half && cc != GGML_CUDA_CC_VOLTA;
+      half_accumulation || (compute_dtype == ScalarType::Half &&
+                            X.scalar_type() == ScalarType::Half);
   const ScalarType result_dtype =
       half_result ? ScalarType::Half : ScalarType::Float;
   Tensor result = torch::stable::new_empty(X, {batch, row}, result_dtype);
@@ -149,15 +154,15 @@ Tensor run_upstream_blas(const Tensor& W, const Tensor& X, int64_t type,
   const cublasStatus_t status =
       cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(row),
                    static_cast<int>(batch), static_cast<int>(k),
-                   half_result ? static_cast<const void*>(&alpha_half)
-                               : static_cast<const void*>(&alpha),
+                   half_accumulation ? static_cast<const void*>(&alpha_half)
+                                     : static_cast<const void*>(&alpha),
                    weights.data_ptr(), input_type, static_cast<int>(k),
                    activation, input_type, static_cast<int>(k),
-                   half_result ? static_cast<const void*>(&beta_half)
-                               : static_cast<const void*>(&beta),
+                   half_accumulation ? static_cast<const void*>(&beta_half)
+                                     : static_cast<const void*>(&beta),
                    result.data_ptr(), half_result ? CUDA_R_16F : CUDA_R_32F,
                    static_cast<int>(row),
-                   half_result ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+                   half_accumulation ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
   STD_TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS,
                   "upstream cuBLAS GEMM failed with status ",

@@ -333,6 +333,8 @@ def test_float_dense_misaligned_weight_uses_blas(monkeypatch):
     from vllm_gguf_plugin.quantization.linear import _fused_mul_mat_gguf
 
     monkeypatch.setenv("VLLM_GGUF_CUDA_DENSE_KERNEL", "upstream")
+    monkeypatch.delenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", raising=False)
+    torch.manual_seed(0)
     storage = torch.randn(64 * 256 + 1, device="cuda", dtype=torch.float16)
     weight = storage[1:].view(64, 256)
     x = torch.randn((1, 256), device="cuda", dtype=torch.float16)

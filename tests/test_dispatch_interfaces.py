@@ -236,6 +236,18 @@ def test_moe_support_query_and_execution_reject_same_invalid_inputs(invalid):
         ops.ggml_moe_mmvf(*args)
 
 
+def test_dense_blas_fp16_accumulation_is_opt_in(monkeypatch):
+    w = torch.full((64, 256), 32, device="cuda", dtype=torch.float16)
+    x = torch.full((1, 256), 32, device="cuda", dtype=torch.float32)
+    args = (w, x, int(Q.F16), 64)
+
+    monkeypatch.delenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", raising=False)
+    torch.testing.assert_close(ops.ggml_dense_blas(*args), x @ w.float().T)
+
+    monkeypatch.setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f16")
+    assert torch.isposinf(ops.ggml_dense_blas(*args)).all()
+
+
 def test_blas_configuration_does_not_disable_non_blas_methods(monkeypatch):
     monkeypatch.setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "invalid")
     w = torch.zeros((128, 256), device="cuda", dtype=torch.float16)
