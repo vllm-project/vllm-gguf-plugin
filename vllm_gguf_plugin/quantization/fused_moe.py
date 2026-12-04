@@ -28,7 +28,12 @@ from .params import (
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
-from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import (
+    IMATRIX_QUANT_TYPES,
+    MMQ_QUANT_TYPES,
+    MMVQ_QUANT_TYPES,
+    logger,
+)
 
 
 def _fused_moe_gguf(
@@ -93,7 +98,12 @@ def _fused_moe_gguf(
             topk_weights.view(num_tokens, top_k, 1)
         )
         ops.moe_sum(out, out_hidden_states)
-    elif weight_type2 in MMVQ_QUANT_TYPES and weight_type in MMVQ_QUANT_TYPES:
+    elif (
+        weight_type2 in MMVQ_QUANT_TYPES
+        and weight_type in MMVQ_QUANT_TYPES
+        and weight_type not in IMATRIX_QUANT_TYPES
+        and weight_type2 not in IMATRIX_QUANT_TYPES
+    ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
