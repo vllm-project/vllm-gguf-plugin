@@ -361,6 +361,116 @@ def test_moe(
     torch.testing.assert_close(output, ref_output, atol=1, rtol=1e-1)
 
 
+def _with_leading_expert(w: torch.Tensor) -> torch.Tensor:
+    # A copy of the last expert sits right before the weights, so a kernel that
+    # reads expert -1 gets finite values instead of an illegal address.
+    return torch.cat([w[-1:], w])[1:]
+
+
+def _skipped_routes(num_tokens: int, top_k: int) -> torch.Tensor:
+    # Half the routes of every token, and every route of the last quarter of
+    # the tokens (CUDA-graph padding), carry vLLM's -1 expert id.
+    skipped = torch.rand(num_tokens, top_k, device="cuda").argsort(1) < top_k // 2
+    skipped[3 * num_tokens // 4 :] = True
+    return skipped
+
+
+@pytest.mark.parametrize("num_tokens", [16, 128])
+@pytest.mark.parametrize("top_k", [4, 8])
+@pytest.mark.parametrize("cuda_graph", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("quant_type", QUANT_TYPES)
+@torch.inference_mode()
+def test_moe_vec_negative_expert_ids(
+    num_tokens: int,
+    top_k: int,
+    cuda_graph: bool,
+    dtype: torch.dtype,
+    quant_type: GGMLQuantizationType,
+):
+    seed_everything(0)
+    H, E = 1024, 16
+
+    w13 = get_gguf_moe_tensors(512, quant_type)[0]
+    w = _with_leading_expert(torch.tensor(w13.data[:E], device="cuda"))
+    N = w.shape[1]
+    x = torch.rand((num_tokens, H), dtype=dtype, device="cuda")
+    topk_ids = torch.randint(
+        0, E, (num_tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    skipped = _skipped_routes(num_tokens, top_k)
+    masked_ids = topk_ids.masked_fill(skipped, -1)
+
+    def run(ids: torch.Tensor) -> torch.Tensor:
+        return ops.ggml_moe_a8_vec(x, w, ids, top_k, quant_type, N, num_tokens)
+
+    if cuda_graph:
+        run(masked_ids)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run(masked_ids)
+        graph.replay()
+    else:
+        output = run(masked_ids)
+    ref_output = run(topk_ids)
+
+    skipped = skipped.flatten()
+    assert torch.count_nonzero(output[skipped]) == 0
+    torch.testing.assert_close(output[~skipped], ref_output[~skipped], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 128])
+@pytest.mark.parametrize("top_k", [4, 8])
+# The float32 `fused_experts` reference exceeds SM89 shared memory at 16 tokens.
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
+@pytest.mark.parametrize("quant_type", QUANT_TYPES)
+@torch.inference_mode()
+def test_moe_negative_expert_ids(
+    num_tokens: int,
+    top_k: int,
+    dtype: torch.dtype,
+    quant_type: GGMLQuantizationType,
+):
+    seed_everything(0)
+    H, E = 1024, 16
+
+    w13, w2 = get_gguf_moe_tensors(512, quant_type)
+    w13_dequant = torch.tensor(dequantize(w13.data[:E], quant_type), device="cuda").to(
+        dtype
+    )
+    w2_dequant = torch.tensor(dequantize(w2.data[:E], quant_type), device="cuda").to(
+        dtype
+    )
+    x = torch.rand((num_tokens, H), dtype=dtype, device="cuda")
+    topk_weights = torch.rand(num_tokens, top_k, device="cuda", dtype=dtype)
+    topk_ids = torch.randint(
+        0, E, (num_tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    skipped = _skipped_routes(num_tokens, top_k)
+
+    output = _fused_moe_gguf(
+        x,
+        _with_leading_expert(torch.tensor(w13.data[:E], device="cuda")),
+        _with_leading_expert(torch.tensor(w2.data[:E], device="cuda")),
+        topk_weights,
+        topk_ids.masked_fill(skipped, -1),
+        quant_type,
+        quant_type,
+        "silu",
+    )
+
+    # A skipped route contributes nothing, whatever its weight.
+    ref_output = fused_experts(
+        x,
+        w13_dequant,
+        w2_dequant,
+        topk_weights.masked_fill(skipped, 0),
+        topk_ids.masked_fill(skipped, 0),
+    ).reshape(output.shape)
+    assert torch.count_nonzero(output[3 * num_tokens // 4 :]) == 0
+    torch.testing.assert_close(output, ref_output, atol=1, rtol=1e-1)
+
+
 @pytest.mark.parametrize("num_tokens", [83, 128])
 @pytest.mark.parametrize("hidden_size", [512])
 @pytest.mark.parametrize("top_k", [4, 8])
