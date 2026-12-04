@@ -7,6 +7,7 @@ import vllm.engine.arg_utils as arg_utils_module
 import vllm.transformers_utils.config as config_module
 from vllm.config.load import LoadConfig
 from vllm.engine.arg_utils import EngineArgs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.model_loader import (
     _LOAD_FORMAT_TO_MODEL_LOADER,
@@ -20,6 +21,8 @@ from .gguf_utils import check_gguf_file, is_gguf, is_remote_gguf, split_remote_g
 from .loader import GGUFModelLoader
 from .quantization import DiffusionGGUFConfig, GGUFConfig
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
+
+logger = init_logger(__name__)
 
 OOTGGUFConfig = GGUFConfig
 OOTGGUFModelLoader = GGUFModelLoader
@@ -108,8 +111,6 @@ def _patch_engine_args() -> None:
             )
             if not explicit_config_source:
                 _check_local_gguf_config_bundle(gguf_model)
-            # Keep the GGUF reference in `model` so engine startup logs and
-            # early errors name the weights that are actually served.
             # ModelConfig resolves the HF config and the generation config
             # from `hf_config_path` in preference to `model`, and the
             # tokenizer would otherwise default to the GGUF file itself.
@@ -117,6 +118,11 @@ def _patch_engine_args() -> None:
                 self.hf_config_path = config_source
             if self.tokenizer is None or _is_gguf_reference(self.tokenizer):
                 self.tokenizer = config_source
+            # ModelConfig validates `model` as a Hugging Face repo id, which a
+            # GGUF file path is not. The weights are read from `model_weights`;
+            # name them here so the startup log still shows what is served.
+            logger.info("Serving GGUF weights %s (config: %s)", gguf_model, config_source)
+            self.model = config_source
         return original_create_model_config(self, *args, **kwargs)
 
     EngineArgs.create_model_config = create_model_config
