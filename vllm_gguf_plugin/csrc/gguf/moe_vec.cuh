@@ -16,6 +16,13 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   if (row >= nrows) {
     return;
   }
+  // vLLM marks padded / skipped routes with a negative expert id.
+  if (expert < 0) {
+    if (threadIdx.x == 0) {
+      dst[blockIdx.z * nrows + row] = scalar_t(0.0f);
+    }
+    return;
+  }
 
   const int blocks_per_row = ncols / qk;
   const int blocks_per_warp = vdr * WARP_SIZE / qi;
