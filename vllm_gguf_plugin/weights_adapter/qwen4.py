@@ -4,12 +4,10 @@
 from __future__ import annotations
 
 import re
-import tempfile
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import gguf
-import numpy as np
 import torch
 from vllm.logger import init_logger
 
@@ -136,16 +134,16 @@ def _map_layer_tensor(layer: int, name: str) -> str | None:
     return None
 
 
-def _write_ple_fp8_shards(
+def _ple_fp8_shards(
     weight: torch.Tensor,
     weight_type: int | None,
     text_config: PretrainedConfig,
-) -> tuple[str, list[tuple[int, int]], int, int]:
-    """Rewrite the GGUF PLE table into file-backed FP8 shards.
+) -> Iterable[tuple[int, torch.Tensor]]:
+    """Convert the GGUF PLE table into FP8 shards, one shard at a time.
 
     vLLM's PLE loader accepts the same ``shard_<i>.weight`` names as the HF
-    checkpoint.  Writing the FP8 data to a temporary file lets the caller map
-    the shards instead of holding a second 20.5 GB tensor in host memory.
+    checkpoint and copies each shard into its own table, so converting lazily
+    keeps only one shard in host memory on top of that table.
     """
     raw = weight.detach().cpu()
     if raw.ndim != 2:
@@ -160,35 +158,18 @@ def _write_ple_fp8_shards(
     quantized = qtype is not None and qtype.name not in ("F32", "F16", "BF16")
     dim = _logical_width(raw, qtype) if quantized else packed
 
-    with tempfile.NamedTemporaryFile(
-        prefix="qwen4-ple-", suffix=".fp8", delete=False
-    ) as tmp:
-        path = tmp.name
-    out = np.memmap(path, dtype=np.uint8, mode="w+", shape=(vocab, dim))
+    logger.info(
+        "Converting the Qwen4 PLE table to %d FP8 shards of %d rows", parts, shard_size
+    )
     raw_np = raw.numpy()
-    chunk = 1 << 20
-    for start in range(0, vocab, chunk):
-        end = min(start + chunk, vocab)
+    for index in range(parts):
+        start, end = index * shard_size, min((index + 1) * shard_size, vocab)
+        rows = raw_np[start:end]
         if quantized:
-            flat = raw_np[start:end].reshape(-1)
-            block = torch.from_numpy(
-                gguf.quants.dequantize(flat, qtype).reshape(end - start, dim)
-            )
-        else:
-            block = torch.from_numpy(raw_np[start:end])
-        fp8 = block.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
-        out[start:end] = fp8.view(torch.uint8).numpy()
-    out.flush()
-    del out
-    spans = [(i * shard_size, min((i + 1) * shard_size, vocab)) for i in range(parts)]
-    return path, spans, shard_size, dim
-
-
-def _ple_shard_views(path: str, spans: list[tuple[int, int]], dim: int):
-    data = np.memmap(path, dtype=np.uint8, mode="r+", shape=(spans[-1][1], dim))
-    for index, (start, end) in enumerate(spans):
-        view = torch.from_numpy(data[start:end]).view(torch.float8_e4m3fn)
-        yield index, view
+            rows = gguf.quants.dequantize(rows.reshape(-1), qtype).reshape(-1, dim)
+        # Out of place: the unquantized rows are a view of the GGUF mapping.
+        block = torch.from_numpy(rows).clamp(-448.0, 448.0)
+        yield index, block.to(torch.float8_e4m3fn)
 
 
 def _logical_width(weight: torch.Tensor, qtype: gguf.GGMLQuantizationType) -> int:
@@ -403,18 +384,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                         hc_weight_types[base] = int(weight.item())
                         continue
                 if _PLE_PENDING_SUFFIX in name:
-                    path, spans, shard_size, dim = _write_ple_fp8_shards(
-                        weight, ple_weight_type, text_config
-                    )
-                    logger.info(
-                        "Qwen4 PLE table written to %s as %d FP8 shards of %d rows",
-                        path,
-                        len(spans),
-                        shard_size,
-                    )
                     prefix = name.removesuffix("pending.weight")
-                    for index, view in _ple_shard_views(path, spans, dim):
-                        yield f"{prefix}shard_{index}.weight", view
+                    shards = _ple_fp8_shards(weight, ple_weight_type, text_config)
+                    for index, shard in shards:
+                        yield f"{prefix}shard_{index}.weight", shard
                     yield prefix + "weight_scale", torch.tensor(1.0)
                     continue
                 if (

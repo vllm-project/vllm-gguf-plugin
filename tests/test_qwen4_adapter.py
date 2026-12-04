@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.util
-import os
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
 
+import gguf
 import torch
 
 # The Qwen3.5 adapter is unrelated to Qwen4, but the package imports it at
@@ -22,11 +22,7 @@ if importlib.util.find_spec("vllm.transformers_utils.configs.qwen3_5") is None:
     sys.modules[qwen35_moe.__name__] = qwen35_moe
 
 from vllm_gguf_plugin.weights_adapter import qwen4 as qwen4_module
-from vllm_gguf_plugin.weights_adapter.qwen4 import (
-    Qwen4GGUFAdapter,
-    _ple_shard_views,
-    _write_ple_fp8_shards,
-)
+from vllm_gguf_plugin.weights_adapter.qwen4 import Qwen4GGUFAdapter, _ple_fp8_shards
 
 FIXTURE = Path(__file__).parent / "fixtures" / "qwen4_gguf_tensor_names.txt"
 NAMES = [line.strip() for line in FIXTURE.read_text().splitlines() if line.strip()]
@@ -160,21 +156,30 @@ def test_qwen4_transform_fuses_indexer_qk():
     )
 
 
-def test_qwen4_ple_table_becomes_fp8_shards(tmp_path):
+def test_qwen4_ple_table_becomes_fp8_shards():
     config = _text_config(split_ngram_parts=4)
     weight = torch.arange(8 * 128, dtype=torch.float16).reshape(8, 128)
-    path, spans, shard_size, dim = _write_ple_fp8_shards(weight, None, config)
-    try:
-        assert shard_size == 2
-        assert dim == 128
-        assert spans == [(0, 2), (2, 4), (4, 6), (6, 8)]
-        shards = dict(_ple_shard_views(path, spans, dim))
-        assert sorted(shards) == [0, 1, 2, 3]
-        assert all(shard.shape == (2, 128) for shard in shards.values())
-        assert all(shard.dtype == torch.float8_e4m3fn for shard in shards.values())
-        assert os.path.getsize(path) == 8 * 128
-    finally:
-        os.remove(path)
+    original = weight.clone()
+    shards = dict(_ple_fp8_shards(weight, None, config))
+    assert sorted(shards) == [0, 1, 2, 3]
+    assert all(shard.shape == (2, 128) for shard in shards.values())
+    assert all(shard.dtype == torch.float8_e4m3fn for shard in shards.values())
+    expected = original.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.equal(torch.cat(list(shards.values())).float(), expected.float())
+    assert torch.equal(weight, original)
+
+
+def test_qwen4_quantized_ple_table_dequantizes_per_shard():
+    config = _text_config(split_ngram_parts=3)
+    values = torch.linspace(-2.0, 2.0, 6 * 64).reshape(6, 64)
+    qtype = gguf.GGMLQuantizationType.Q8_0
+    packed = torch.from_numpy(gguf.quants.quantize(values.numpy(), qtype))
+    shards = dict(_ple_fp8_shards(packed, int(qtype), config))
+    assert sorted(shards) == [0, 1, 2]
+    assert all(shard.shape == (2, 64) for shard in shards.values())
+    whole = gguf.quants.dequantize(packed.numpy(), qtype).reshape(6, 64)
+    expected = torch.from_numpy(whole).to(torch.float8_e4m3fn)
+    assert torch.equal(torch.cat(list(shards.values())).float(), expected.float())
 
 
 def test_qwen4_splits_hyper_connection_down_and_inject():
