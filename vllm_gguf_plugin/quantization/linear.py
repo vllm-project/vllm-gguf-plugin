@@ -109,11 +109,8 @@ def _dequant_mul_mat(
     return y
 
 
-# A shard stored unquantized (the Qwen4 QSA indexer is bf16, fused into a byte container
-# with quantised siblings) IS its dtype: the recorded type falls back to the layer's
-# quantised one, and ggml_dense refuses a float tensor against a quantised type. Measured
-# 06/12 on the Qwen4 IQ2_XXS build: the mixed `qkv_proj` was the only route 0, and BF16
-# routes fine once named.
+# An unquantized shard (the Qwen4 QSA indexer is bf16, merged into a byte container
+# with quantized siblings) is dispatched as its dtype, not the layer's quantized type.
 _FLOAT_WEIGHT_TYPES = {
     torch.float32: int(WeightType.F32),
     torch.float16: int(WeightType.F16),
@@ -303,6 +300,8 @@ class GGUFLinearMethod(LinearMethodBase):
                     current_row + rows,
                     row_bytes,
                 )
+                # A dtype view needs an offset aligned to its element size.
+                storage_size += -storage_size % data.element_size()
                 shard_storage_map[shard_id] = (
                     storage_size,
                     rows,
@@ -439,7 +438,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 out = fused_mul_mat_gguf_op(x, weight, shard_weight_types[0])
                 if bias is not None:
                     out.add_(bias)
-                return out.view(*lead_shape, -1)
+                return out.view(*lead_shape, out.shape[-1])
             result = []
             for idx in shard_id:
                 start, end, offset = layer.weight.shard_offset_map[idx]
@@ -451,9 +450,7 @@ class GGUFLinearMethod(LinearMethodBase):
                     shard_weight = weight[start:end, :offset].contiguous()
                 else:
                     storage_offset, rows, packed_row_size = shard_storage_map[idx]
-                    block = weight.narrow(
-                        0, storage_offset, rows * packed_row_size
-                    )
+                    block = weight.narrow(0, storage_offset, rows * packed_row_size)
                     shard_dtype = (shard_dtype_map or {}).get(idx)
                     shard_weight = (
                         block.view(shard_dtype).view(rows, -1)
@@ -468,4 +465,4 @@ class GGUFLinearMethod(LinearMethodBase):
             out = fused_mul_mat_gguf_op(x, weight, weight_type)
         if bias is not None:
             out.add_(bias)
-        return out.view(*lead_shape, -1)
+        return out.view(*lead_shape, out.shape[-1])
