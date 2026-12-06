@@ -109,11 +109,25 @@ def _dequant_mul_mat(
     return y
 
 
+# A shard stored unquantized (the Qwen4 QSA indexer is bf16, fused into a byte container
+# with quantised siblings) IS its dtype: the recorded type falls back to the layer's
+# quantised one, and ggml_dense refuses a float tensor against a quantised type. Measured
+# 06/12 on the Qwen4 IQ2_XXS build: the mixed `qkv_proj` was the only route 0, and BF16
+# routes fine once named.
+_FLOAT_WEIGHT_TYPES = {
+    torch.float32: int(WeightType.F32),
+    torch.float16: int(WeightType.F16),
+    torch.bfloat16: int(WeightType.BF16),
+}
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    if weight.is_floating_point():
+        weight_type = _FLOAT_WEIGHT_TYPES.get(weight.dtype, weight_type)
     mode = ops.cuda_dense_kernel_mode()
     if mode in {"auto", "upstream"}:
         return ops.ggml_dense(weight, x, weight_type, weight.shape[0])

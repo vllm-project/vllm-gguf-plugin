@@ -636,3 +636,34 @@ def test_tied_lm_head_has_no_bias():
     lm_head = GGUFEmbeddingMethod.tie_weights(None, torch.nn.Module(), embed_tokens)
     assert lm_head is embed_tokens
     assert lm_head.bias is None
+
+
+def test_a_floating_shard_is_dispatched_as_its_dtype(monkeypatch):
+    """Measured 06/12 on the Qwen4 IQ2_XXS build: the QSA `qkv_proj` fuses Q6_K shards
+    with the indexer's bf16 halves, whose recorded type falls back to the layer's Q6_K;
+    `ggml_dense` then refuses a bf16 tensor against a quantised type (route 0, the only
+    one of the matrix). The bytes ARE bf16, so the type handed to the kernel is."""
+    from gguf import GGMLQuantizationType
+
+    from vllm_gguf_plugin.quantization import linear as gguf_linear
+
+    sent: list[int] = []
+
+    def fake_dense(weight, x, weight_type, row):
+        sent.append(weight_type)
+        return torch.zeros((x.shape[0], row), dtype=x.dtype, device=x.device)
+
+    monkeypatch.setattr(gguf_linear.ops, "cuda_dense_kernel_mode", lambda: "auto")
+    monkeypatch.setattr(gguf_linear.ops, "ggml_dense", fake_dense)
+    x = torch.ones((2, 8), dtype=torch.bfloat16)
+    for dtype, expected in ((torch.bfloat16, GGMLQuantizationType.BF16),
+                            (torch.float16, GGMLQuantizationType.F16),
+                            (torch.float32, GGMLQuantizationType.F32)):
+        w = torch.ones((4, 8), dtype=dtype)
+        gguf_linear._fused_mul_mat_gguf(x, w, int(GGMLQuantizationType.Q6_K))
+        assert sent[-1] == int(expected)
+    # a packed byte shard keeps the type it was recorded with
+    gguf_linear._fused_mul_mat_gguf(
+        x, torch.zeros((4, 8), dtype=torch.uint8), int(GGMLQuantizationType.Q6_K)
+    )
+    assert sent[-1] == int(GGMLQuantizationType.Q6_K)
