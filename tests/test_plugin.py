@@ -3,6 +3,7 @@
 import gc
 import weakref
 
+import pytest
 import torch
 import vllm.engine.arg_utils as arg_utils_module
 import vllm.model_executor.layers.linear as linear_module
@@ -261,6 +262,33 @@ def test_gguf_config_parser_uses_parent_dir_for_local_file(tmp_path, monkeypatch
     assert config.architectures == ["Qwen3MoeForCausalLM"]
 
 
+def test_gguf_config_parser_fallback_to_config_architectures(tmp_path, monkeypatch):
+    gguf_path = tmp_path / "model.gguf"
+    gguf_path.write_bytes(b"GGUF")
+
+    def fake_parse(
+        self, model, trust_remote_code, revision=None, code_revision=None, **kwargs
+    ):
+        cfg = PretrainedConfig(model_type="custom_or_new_model")
+        cfg.architectures = ["DeepseekV4ForCausalLM"]
+        return {}, cfg
+
+    monkeypatch.setattr(
+        gguf_config_parser_module.HFConfigParser,
+        "parse",
+        fake_parse,
+    )
+    monkeypatch.setattr(
+        gguf_config_parser_module,
+        "maybe_patch_hf_config_from_gguf",
+        lambda model, config: config,
+    )
+
+    config_dict, config = GGUFConfigParser().parse(gguf_path, trust_remote_code=False)
+    assert config_dict["architectures"] == ["DeepseekV4ForCausalLM"]
+    assert config.architectures == ["DeepseekV4ForCausalLM"]
+
+
 def test_register_sets_engine_args_for_gguf_model(monkeypatch):
     register()
     captured = {}
@@ -275,10 +303,138 @@ def test_register_sets_engine_args_for_gguf_model(monkeypatch):
     engine_args.create_model_config()
 
     assert captured["config_format"] == "gguf"
+    # ModelConfig validates `model` as a Hugging Face repo id, which a GGUF
+    # file path is not; the weights travel in `model_weights` and `model`
+    # names the config source. The GGUF reference stays visible through
+    # `model_weights` and the startup log line.
     assert captured["model"] == "/tmp/tokenizer"
+    assert captured["hf_config_path"] == "/tmp/tokenizer"
+    assert captured["tokenizer"] == "/tmp/tokenizer"
     assert captured["model_weights"] == "/tmp/model.gguf"
     assert captured["quantization"] == "gguf"
     assert engine_args.load_format == "gguf"
+
+
+def test_local_gguf_model_reference_is_preserved(monkeypatch, tmp_path):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    (tmp_path / "config.json").write_text("{}")
+    engine_args = EngineArgs(model=str(gguf_path))
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == str(tmp_path)
+    assert captured["hf_config_path"] == str(tmp_path)
+    assert captured["tokenizer"] == str(tmp_path)
+    assert captured["model_weights"] == str(gguf_path)
+
+
+def test_local_gguf_without_config_bundle_fails_fast(monkeypatch, tmp_path):
+    register()
+
+    def fake_model_config(**kwargs):
+        raise AssertionError("config resolution must not run without config.json")
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(model=str(gguf_path))
+
+    with pytest.raises(ValueError, match="config.json"):
+        engine_args.create_model_config()
+
+
+def test_local_gguf_missing_config_ok_with_explicit_hf_config_path(
+    monkeypatch, tmp_path
+):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(
+        model=str(gguf_path),
+        hf_config_path="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
+
+
+def test_local_gguf_missing_config_ok_with_explicit_tokenizer(monkeypatch, tmp_path):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    gguf_path = tmp_path / "model.Q4_K_M.gguf"
+    gguf_path.write_bytes(b"GGUF" + b"\x00" * 8)
+    engine_args = EngineArgs(
+        model=str(gguf_path),
+        tokenizer="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
+
+
+def test_remote_gguf_reference_is_preserved(monkeypatch):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    engine_args = EngineArgs(model="Qwen/Qwen3-0.6B-GGUF:Q8_0")
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "Qwen/Qwen3-0.6B-GGUF"
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B-GGUF"
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B-GGUF"
+
+
+def test_explicit_hf_config_path_is_kept_for_gguf_model(monkeypatch):
+    register()
+    captured = {}
+
+    def fake_model_config(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    engine_args = EngineArgs(
+        model="/tmp/model.gguf",
+        hf_config_path="Qwen/Qwen3-0.6B",
+    )
+
+    engine_args.create_model_config()
+
+    assert captured["model"] == "Qwen/Qwen3-0.6B"
+    assert captured["hf_config_path"] == "Qwen/Qwen3-0.6B"
+    assert captured["tokenizer"] == "Qwen/Qwen3-0.6B"
 
 
 def test_register_skips_speculator_probe_for_gguf():
@@ -480,3 +636,34 @@ def test_tied_lm_head_has_no_bias():
     lm_head = GGUFEmbeddingMethod.tie_weights(None, torch.nn.Module(), embed_tokens)
     assert lm_head is embed_tokens
     assert lm_head.bias is None
+
+
+def test_a_floating_shard_is_dispatched_as_its_dtype(monkeypatch):
+    """Measured 06/12 on the Qwen4 IQ2_XXS build: the QSA `qkv_proj` fuses Q6_K shards
+    with the indexer's bf16 halves, whose recorded type falls back to the layer's Q6_K;
+    `ggml_dense` then refuses a bf16 tensor against a quantised type (route 0, the only
+    one of the matrix). The bytes ARE bf16, so the type handed to the kernel is."""
+    from gguf import GGMLQuantizationType
+
+    from vllm_gguf_plugin.quantization import linear as gguf_linear
+
+    sent: list[int] = []
+
+    def fake_dense(weight, x, weight_type, row):
+        sent.append(weight_type)
+        return torch.zeros((x.shape[0], row), dtype=x.dtype, device=x.device)
+
+    monkeypatch.setattr(gguf_linear.ops, "cuda_dense_kernel_mode", lambda: "auto")
+    monkeypatch.setattr(gguf_linear.ops, "ggml_dense", fake_dense)
+    x = torch.ones((2, 8), dtype=torch.bfloat16)
+    for dtype, expected in ((torch.bfloat16, GGMLQuantizationType.BF16),
+                            (torch.float16, GGMLQuantizationType.F16),
+                            (torch.float32, GGMLQuantizationType.F32)):
+        w = torch.ones((4, 8), dtype=dtype)
+        gguf_linear._fused_mul_mat_gguf(x, w, int(GGMLQuantizationType.Q6_K))
+        assert sent[-1] == int(expected)
+    # a packed byte shard keeps the type it was recorded with
+    gguf_linear._fused_mul_mat_gguf(
+        x, torch.zeros((4, 8), dtype=torch.uint8), int(GGMLQuantizationType.Q6_K)
+    )
+    assert sent[-1] == int(GGMLQuantizationType.Q6_K)
