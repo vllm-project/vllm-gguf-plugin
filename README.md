@@ -73,6 +73,13 @@ vllm serve unsloth/Qwen3.5-4B-MTP-GGUF:Q4_K_M \
 For a GGUF without a `nextn` block, omit `--speculative-config`; the backbone
 loads normally without MTP.
 
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `VLLM_GGUF_USE_CUDA` | `1` | Use custom CUDA GGUF kernels when available; set to `0` to fall back to Triton kernels. |
+| `VLLM_GGUF_REPACK_WEIGHTS` | `1` | Repack eligible CUDA linear and MoE GGUF weights (`Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`) into a zero-expansion L1/L2-aligned tiled SoA layout after loading; set to `0` to use unrepacked AoS weights. |
+
 ## Tested model coverage
 
 The plugin uses vLLM's model implementations and a generic GGUF weight

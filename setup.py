@@ -48,6 +48,9 @@ if _should_build_extension():
                 sources=[
                     "vllm_gguf_plugin/csrc/torch_bindings.cpp",
                     "vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu",
+                    "vllm_gguf_plugin/csrc/gguf/repack_weights.cu",
+                    "vllm_gguf_plugin/csrc/gguf/repack_gemv.cu",
+                    "vllm_gguf_plugin/csrc/gguf/repack_mmq.cu",
                 ],
                 include_dirs=[
                     "vllm_gguf_plugin/csrc",
