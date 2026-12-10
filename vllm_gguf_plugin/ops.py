@@ -175,12 +175,109 @@ if (
         return torch.empty((X.size(0) * top_k, row), dtype=X.dtype, device=W.device)
 
 
+if (
+    _CUDA_AVAILABLE
+    and hasattr(torch.ops, "_C_gguf")
+    and hasattr(torch.ops._C_gguf, "ggml_repack_weight")
+):
+
+    @register_fake("_C_gguf::ggml_repack_weight")
+    def _ggml_repack_weight_fake(
+        W: torch.Tensor,
+        quant_type: int,
+        rows: torch.SymInt,
+        cols: torch.SymInt,
+    ) -> torch.Tensor:
+        del quant_type, rows, cols
+        return torch.empty_like(W)
+
+    @register_fake("_C_gguf::ggml_dequantize_repacked")
+    def _ggml_dequantize_repacked_fake(
+        W: torch.Tensor,
+        quant_type: int,
+        m: torch.SymInt,
+        n: torch.SymInt,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        del quant_type
+        return torch.empty((m, n), dtype=dtype or torch.float16, device=W.device)
+
+    @register_fake("_C_gguf::ggml_mul_mat_vec_a8_repacked")
+    def _ggml_mul_mat_vec_a8_repacked_fake(
+        W: torch.Tensor,
+        X: torch.Tensor,
+        quant_type: int,
+        row: torch.SymInt,
+    ) -> torch.Tensor:
+        del quant_type
+        return torch.empty((X.shape[0], row), dtype=X.dtype, device=W.device)
+
+    @register_fake("_C_gguf::ggml_mul_mat_a8_repacked")
+    def _ggml_mul_mat_a8_repacked_fake(
+        W: torch.Tensor,
+        X: torch.Tensor,
+        quant_type: int,
+        row: torch.SymInt,
+    ) -> torch.Tensor:
+        del quant_type
+        return torch.empty((X.size(0), row), dtype=X.dtype, device=W.device)
+
+    @register_fake("_C_gguf::ggml_moe_a8_repacked")
+    def _ggml_moe_a8_repacked_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor,
+        quant_type: int,
+        row: torch.SymInt,
+        top_k: torch.SymInt,
+        tokens: torch.SymInt,
+    ) -> torch.Tensor:
+        del sorted_token_ids, expert_ids, num_tokens_post_padded, quant_type, tokens
+        return torch.empty((X.size(0) * top_k, row), dtype=X.dtype, device=W.device)
+
+    @register_fake("_C_gguf::ggml_moe_a8_vec_repacked")
+    def _ggml_moe_a8_vec_repacked_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        topk_ids: torch.Tensor,
+        top_k: int,
+        quant_type: int,
+        row: torch.SymInt,
+        tokens: torch.SymInt,
+    ) -> torch.Tensor:
+        del topk_ids, quant_type, tokens
+        return torch.empty((X.size(0) * top_k, row), dtype=X.dtype, device=W.device)
+
+
 # --- Public API ---
 
 
-def ggml_dequantize(
-    W: torch.Tensor, quant_type: int, m: int, n: int, dtype: torch.dtype | None
+def ggml_can_repack(quant_type: int, rows: int, cols: int) -> bool:
+    if not _cuda_kernel_available("ggml_can_repack") or not _cuda_kernel_available(
+        "ggml_repack_weight"
+    ):
+        return False
+    return bool(torch.ops._C_gguf.ggml_can_repack(int(quant_type), rows, cols))
+
+
+def ggml_repack_weight(
+    W: torch.Tensor, quant_type: int, rows: int, cols: int
 ) -> torch.Tensor:
+    return torch.ops._C_gguf.ggml_repack_weight(W, int(quant_type), rows, cols)
+
+
+def ggml_dequantize(
+    W: torch.Tensor,
+    quant_type: int,
+    m: int,
+    n: int,
+    dtype: torch.dtype | None,
+    repacked: bool = False,
+) -> torch.Tensor:
+    if repacked:
+        return torch.ops._C_gguf.ggml_dequantize_repacked(W, quant_type, m, n, dtype)
     if _cuda_kernel_available("ggml_dequantize", quant_type):
         return torch.ops._C_gguf.ggml_dequantize(W, quant_type, m, n, dtype)
     return ggml_dequantize_triton(W, quant_type, m, n, dtype)
@@ -191,7 +288,10 @@ def ggml_mul_mat_vec_a8(
     X: torch.Tensor,
     quant_type: int,
     row: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
+    if repacked:
+        return torch.ops._C_gguf.ggml_mul_mat_vec_a8_repacked(W, X, quant_type, row)
     if _cuda_kernel_available("ggml_mul_mat_vec_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
@@ -202,7 +302,10 @@ def ggml_mul_mat_a8(
     X: torch.Tensor,
     quant_type: int,
     row: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
+    if repacked:
+        return torch.ops._C_gguf.ggml_mul_mat_a8_repacked(W, X, quant_type, row)
     if _cuda_gemm_kernel_available("ggml_mul_mat_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
@@ -218,7 +321,20 @@ def ggml_moe_a8(
     row: int,
     top_k: int,
     tokens: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
+    if repacked:
+        return torch.ops._C_gguf.ggml_moe_a8_repacked(
+            X,
+            W,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            quant_type,
+            row,
+            top_k,
+            tokens,
+        )
     if _cuda_gemm_kernel_available("ggml_moe_a8", quant_type):
         return torch.ops._C_gguf.ggml_moe_a8(
             X,
@@ -252,7 +368,12 @@ def ggml_moe_a8_vec(
     quant_type: int,
     row: int,
     tokens: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
+    if repacked:
+        return torch.ops._C_gguf.ggml_moe_a8_vec_repacked(
+            X, W, topk_ids, top_k, quant_type, row, tokens
+        )
     if _cuda_kernel_available("ggml_moe_a8_vec", quant_type):
         return torch.ops._C_gguf.ggml_moe_a8_vec(
             X, W, topk_ids, top_k, quant_type, row, tokens
@@ -276,7 +397,9 @@ def ggml_moe_a8_vec(
     )
 
 
-def ggml_moe_get_block_size(quant_type: int) -> int:
+def ggml_moe_get_block_size(quant_type: int, repacked: bool = False) -> int:
+    if repacked:
+        return 4
     if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
     return get_triton_moe_block_m(quant_type)

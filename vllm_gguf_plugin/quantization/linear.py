@@ -12,6 +12,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
+from ..repack import maybe_repack_linear_layer
 from .layout import GGUFLinearLayout
 from .params import (
     GGUFUninitializedWeightParameter,
@@ -33,9 +34,14 @@ from .utils import (
 
 
 def _fused_mul_mat_gguf(
-    x: torch.Tensor, weight: torch.Tensor, weight_type: int
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_type: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
-    if weight_type in IMATRIX_QUANT_TYPES:
+    if repacked:
+        mmvq_safe = 8
+    elif weight_type in IMATRIX_QUANT_TYPES:
         mmvq_safe = 8 if weight.shape[0] > 5120 else 16
     else:
         mmvq_safe = 2 if weight.shape[0] > 5120 else 6
@@ -44,9 +50,14 @@ def _fused_mul_mat_gguf(
     if weight_type in UNQUANTIZED_TYPES:
         return x @ weight.T
     if x.shape[0] <= mmvq_safe and weight_type in MMVQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_vec_a8(weight, x, weight_type, weight.shape[0])
-    elif weight_type in MMQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_a8(weight, x, weight_type, weight.shape[0])
+        y = ops.ggml_mul_mat_vec_a8(weight, x, weight_type, weight.shape[0], repacked)
+    elif repacked and weight_type not in MMQ_QUANT_TYPES and x.shape[0] > 64:
+        block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
+        shape = (weight.shape[0], weight.shape[1] // type_size * block_size)
+        weight = ops.ggml_dequantize(weight, weight_type, *shape, x.dtype, True)
+        y = x @ weight.T
+    elif repacked or weight_type in MMQ_QUANT_TYPES:
+        y = ops.ggml_mul_mat_a8(weight, x, weight_type, weight.shape[0], repacked)
     elif weight_type in DEQUANT_TYPES:
         block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
         shape = (weight.shape[0], weight.shape[1] // type_size * block_size)
@@ -62,7 +73,9 @@ def _fused_mul_mat_gguf_fake(
     x: torch.Tensor,
     weight: torch.Tensor,
     weight_type: int,
+    repacked: bool = False,
 ) -> torch.Tensor:
+    del weight_type, repacked
     return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
 
 
@@ -160,6 +173,8 @@ class GGUFLinearMethod(LinearMethodBase):
                 f"Unsupported GGUF quantization type {weight_type} in layer {layer}."
             )
         self._create_padded_weight_param(layer)
+        if type(self) is GGUFLinearMethod:
+            maybe_repack_linear_layer(layer)
 
     def _materialize_gguf_parameters(self, layer: torch.nn.Module) -> None:
         self._materialize_weight(layer)
@@ -232,8 +247,27 @@ class GGUFLinearMethod(LinearMethodBase):
         lead_shape = x.shape[:-1]
         x = x.reshape(-1, x.shape[-1])
 
+        def _call_mul_mat(w: torch.Tensor, wtype: int, is_rp: bool) -> torch.Tensor:
+            if is_rp:
+                return fused_mul_mat_gguf_op(x, w, wtype, True)
+            return fused_mul_mat_gguf_op(x, w, wtype)
+
+        repacked = getattr(layer, "gguf_repacked", False)
+        mixed_specs = getattr(layer, "gguf_mixed_shard_specs", None)
         shard_id = layer.weight.shard_id
         if shard_id:
+            if mixed_specs is not None:
+                out = torch.cat(
+                    [
+                        _call_mul_mat(getattr(layer, buf_name), wtype, is_rp)
+                        for buf_name, wtype, is_rp in mixed_specs
+                    ],
+                    dim=1,
+                )
+                if bias is not None:
+                    out.add_(bias)
+                return out.view(*lead_shape, -1)
+
             shard_id = ["q", "k", "v"] if "q" in shard_id else shard_id
             weight = layer.weight
             fallback_wtype = layer.weight_type.weight_type
@@ -242,7 +276,7 @@ class GGUFLinearMethod(LinearMethodBase):
                 for idx in shard_id
             ]
             if len(set(shard_weight_types)) == 1:
-                out = fused_mul_mat_gguf_op(x, weight, shard_weight_types[0])
+                out = _call_mul_mat(weight, shard_weight_types[0], repacked)
                 if bias is not None:
                     out.add_(bias)
                 return out.view(*lead_shape, -1)
@@ -253,15 +287,15 @@ class GGUFLinearMethod(LinearMethodBase):
                     idx, fallback_wtype
                 )
                 result.append(
-                    fused_mul_mat_gguf_op(
-                        x, weight[start:end, :offset].contiguous(), weight_type
+                    _call_mul_mat(
+                        weight[start:end, :offset].contiguous(), weight_type, False
                     )
                 )
             out = torch.cat(result, axis=1)
         else:
             weight = layer.weight
             weight_type = layer.weight_type.weight_type
-            out = fused_mul_mat_gguf_op(x, weight, weight_type)
+            out = _call_mul_mat(weight, weight_type, repacked)
         if bias is not None:
             out.add_(bias)
         return out.view(*lead_shape, -1)
