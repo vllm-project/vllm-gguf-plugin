@@ -20,7 +20,16 @@ def _package_version() -> str:
 
 def _should_build_extension() -> bool:
     packaging_commands = {"sdist", "egg_info", "dist_info"}
-    return not any(command in packaging_commands for command in sys.argv[1:])
+    if any(command in packaging_commands for command in sys.argv[1:]):
+        return False
+    import torch
+
+    # Without CUDA or ROCm (e.g. Apple Silicon), install the pure-Python
+    # package; ops fall back to Triton or a platform-provided backend.
+    return (
+        torch.version.cuda is not None
+        or getattr(torch.version, "hip", None) is not None
+    )
 
 
 setup_kwargs: dict = {"version": _package_version()}
