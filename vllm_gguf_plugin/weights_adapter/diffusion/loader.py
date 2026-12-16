@@ -180,10 +180,11 @@ def _gguf_weights_for_loadable_names(
         if name in loadable_names and f"{base_name}.weight_type" not in loadable_names:
             # The module intentionally keeps this parameter unquantized:
             # restore the dense weight from the packed GGUF data.
-            yield (
-                name,
-                _dense_weight_from_gguf_weight(tensor, weight_types[base_name]),
-            )
+            dense = _dense_weight_from_gguf_weight(tensor, weight_types[base_name])
+            orig_shape = getattr(tensor, "gguf_orig_shape", None)
+            if orig_shape is not None:
+                dense = dense.reshape(orig_shape)
+            yield name, dense
         else:
             # Packed path: the module registers a sibling weight_type
             # parameter, or the name is remapped by ``model.load_weights``.

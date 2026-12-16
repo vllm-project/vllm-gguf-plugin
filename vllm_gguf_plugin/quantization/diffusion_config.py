@@ -27,6 +27,9 @@ def dequant_gemm_gguf(
     block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
     shape = (weight.shape[0], weight.shape[1] // type_size * block_size)
     weight = ops.ggml_dequantize(weight, weight_type, *shape, x.dtype)
+    # A row of a ComfyUI-GGUF reshaped weight can hold several original rows
+    # (see ``restore_orig_shape``); split it back into rows of the input size.
+    weight = weight.reshape(-1, x.shape[-1])
     return x @ weight.T
 
 
