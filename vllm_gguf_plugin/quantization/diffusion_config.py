@@ -85,9 +85,13 @@ class DiffusionGGUFConfig(GGUFConfig):
         self,
         gguf_model: str | None = None,
         unquantized_modules: list[str] | None = None,
+        component_gguf_models: dict[str, str] | None = None,
     ) -> None:
         super().__init__(unquantized_modules=unquantized_modules or [])
         self.gguf_model = gguf_model
+        # GGUF files for other pipeline components, keyed by component name
+        # (for example ``{"text_encoder": "<repo>/<file>.gguf"}``).
+        self.component_gguf_models = dict(component_gguf_models or {})
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

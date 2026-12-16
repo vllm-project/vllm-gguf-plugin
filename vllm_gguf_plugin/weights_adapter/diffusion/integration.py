@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from .loader import (
     DiffusionWeightSource,
+    get_component_gguf_models_from_config,
     get_gguf_model_from_config,
     is_gguf_quant_config,
     load_diffusion_gguf_weights,
@@ -109,6 +110,9 @@ def _patch_diffusers_loader() -> None:
             revision=self.od_config.revision,
             download_dir=self.load_config.download_dir,
             ignore_patterns=self.load_config.ignore_patterns,
+            component_gguf_models=get_component_gguf_models_from_config(
+                self.quant_config
+            ),
         )
 
         self.counter_after_loading_weights = time.perf_counter()

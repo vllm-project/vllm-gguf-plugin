@@ -31,6 +31,12 @@ def get_diffusion_gguf_adapter(*args, **kwargs):
     return _get_adapter(*args, **kwargs)
 
 
+def get_diffusion_gguf_component_adapter(*args, **kwargs):
+    from . import get_diffusion_gguf_component_adapter as _get_adapter
+
+    return _get_adapter(*args, **kwargs)
+
+
 @dataclass
 class DiffusionWeightSource:
     """Minimal description of a diffusion-model weight source."""
@@ -48,6 +54,17 @@ def is_gguf_quant_config(quant_config: object) -> bool:
     if hasattr(quant_config, "get_name") and quant_config.get_name() == "gguf":
         return True
     return isinstance(quant_config, dict) and quant_config.get("method") == "gguf"
+
+
+def get_component_gguf_models_from_config(quant_config: object) -> dict[str, str]:
+    """Extract ``component_gguf_models`` (component name -> GGUF reference)."""
+    if quant_config is None:
+        return {}
+    if isinstance(quant_config, dict):
+        models = quant_config.get("component_gguf_models")
+    else:
+        models = getattr(quant_config, "component_gguf_models", None)
+    return dict(models or {})
 
 
 def get_gguf_model_from_config(quant_config: object) -> str | None:
@@ -194,6 +211,7 @@ def load_diffusion_gguf_weights(
     revision: str | None = None,
     download_dir: str | None = None,
     ignore_patterns: str | list[str] | None = None,
+    component_gguf_models: dict[str, str] | None = None,
 ) -> set[str]:
     """Load diffusion-model weights from a GGUF file.
 
@@ -201,6 +219,9 @@ def load_diffusion_gguf_weights(
       - The adapter-selected GGUF source loads exclusively from GGUF.
         GGUF weights may be restored to dense tensors when the host module
         intentionally keeps that parameter unquantized.
+      - A source named in ``component_gguf_models`` (by component name, the
+        source prefix without its trailing dot) loads from that GGUF file
+        through the component's adapter.
       - All other sources (text encoder, VAE, etc.) load exclusively from HF.
 
     Args:
@@ -226,11 +247,37 @@ def load_diffusion_gguf_weights(
         ignore_patterns=ignore_patterns,
     )
     adapter = get_diffusion_gguf_adapter(gguf_file, model_class_name, model_type)
+    component_adapters = {
+        component.removesuffix(".") + ".": get_diffusion_gguf_component_adapter(
+            resolve_gguf_model_path(
+                gguf_model=reference,
+                revision=revision,
+                download_dir=download_dir,
+                ignore_patterns=ignore_patterns,
+            ),
+            component.removesuffix(".") + ".",
+            model_class_name,
+            model_type,
+        )
+        for component, reference in (component_gguf_models or {}).items()
+    }
     loaded: set[str] = set()
     loadable_names: set[str] | None = None
 
     for source in sources:
-        if _is_gguf_source(source, adapter):
+        component_adapter = component_adapters.pop(source.prefix, None)
+        if component_adapter is not None:
+            loadable_names = loadable_names or _get_loadable_names(model)
+            loaded |= model.load_weights(
+                _gguf_weights_for_loadable_names(
+                    (
+                        (source.prefix + name, tensor)
+                        for name, tensor in component_adapter.weights_iterator()
+                    ),
+                    loadable_names,
+                )
+            )
+        elif _is_gguf_source(source, adapter):
             loadable_names = loadable_names or _get_loadable_names(model)
             gguf_iter = (
                 (source.prefix + name, tensor)
@@ -253,4 +300,9 @@ def load_diffusion_gguf_weights(
                 )
             )
 
+    if component_adapters:
+        raise ValueError(
+            "component_gguf_models names components without a weight source: "
+            f"{sorted(prefix.removesuffix('.') for prefix in component_adapters)}"
+        )
     return loaded
