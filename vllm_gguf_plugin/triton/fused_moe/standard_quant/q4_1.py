@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 from ...gemm.utils import (
     GGML_TYPE_Q4_1,

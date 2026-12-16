@@ -1,6 +1,5 @@
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q4_1 = 3

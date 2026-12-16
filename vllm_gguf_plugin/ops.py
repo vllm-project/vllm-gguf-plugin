@@ -105,6 +105,28 @@ def _cuda_gemm_kernel_available(op_name: str, quant_type: int) -> bool:
     return _cuda_kernel_available(op_name) and int(quant_type) in _CUDA_GEMM_QUANT_TYPES
 
 
+def _mps_ops(W: torch.Tensor, quant_type: int):
+    """Return vllm-metal's GGUF ops when ``W`` lives on MPS and the type is supported.
+
+    The Metal kernels ship with vllm-metal; the import is lazy so CUDA and CPU
+    installs never depend on it.
+    """
+    if W.device.type != "mps":
+        return None
+    try:
+        from vllm_metal.pytorch_backend import gguf_ops
+    except ImportError as error:
+        raise NotImplementedError(
+            "GGUF weights on MPS need vllm-metal's GGUF kernels; install vllm-metal"
+        ) from error
+    if int(quant_type) not in gguf_ops.MPS_DEQUANT_TYPES:
+        raise NotImplementedError(
+            f"GGUF quantization type {quant_type} is not supported on MPS; "
+            f"supported: {sorted(int(t) for t in gguf_ops.MPS_DEQUANT_TYPES)}"
+        )
+    return gguf_ops
+
+
 # --- Fake implementations for CUDA custom ops (needed for torch.compile) ---
 
 if (
@@ -181,6 +203,8 @@ if (
 def ggml_dequantize(
     W: torch.Tensor, quant_type: int, m: int, n: int, dtype: torch.dtype | None
 ) -> torch.Tensor:
+    if (mps := _mps_ops(W, quant_type)) is not None:
+        return mps.ggml_dequantize(W, quant_type, m, n, dtype)
     if _cuda_kernel_available("ggml_dequantize", quant_type):
         return torch.ops._C_gguf.ggml_dequantize(W, quant_type, m, n, dtype)
     return ggml_dequantize_triton(W, quant_type, m, n, dtype)
@@ -192,6 +216,8 @@ def ggml_mul_mat_vec_a8(
     quant_type: int,
     row: int,
 ) -> torch.Tensor:
+    if (mps := _mps_ops(W, quant_type)) is not None:
+        return mps.ggml_mul_mat_vec_a8(W, X, quant_type, row)
     if _cuda_kernel_available("ggml_mul_mat_vec_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
@@ -203,6 +229,8 @@ def ggml_mul_mat_a8(
     quant_type: int,
     row: int,
 ) -> torch.Tensor:
+    if (mps := _mps_ops(W, quant_type)) is not None:
+        return mps.ggml_mul_mat_a8(W, X, quant_type, row)
     if _cuda_gemm_kernel_available("ggml_mul_mat_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)

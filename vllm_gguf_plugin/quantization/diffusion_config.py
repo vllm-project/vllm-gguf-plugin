@@ -27,6 +27,9 @@ def dequant_gemm_gguf(
     block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
     shape = (weight.shape[0], weight.shape[1] // type_size * block_size)
     weight = ops.ggml_dequantize(weight, weight_type, *shape, x.dtype)
+    # A row of a ComfyUI-GGUF reshaped weight can hold several original rows
+    # (see ``restore_orig_shape``); split it back into rows of the input size.
+    weight = weight.reshape(-1, x.shape[-1])
     return x @ weight.T
 
 
@@ -85,9 +88,13 @@ class DiffusionGGUFConfig(GGUFConfig):
         self,
         gguf_model: str | None = None,
         unquantized_modules: list[str] | None = None,
+        component_gguf_models: dict[str, str] | None = None,
     ) -> None:
         super().__init__(unquantized_modules=unquantized_modules or [])
         self.gguf_model = gguf_model
+        # GGUF files for other pipeline components, keyed by component name
+        # (for example ``{"text_encoder": "<repo>/<file>.gguf"}``).
+        self.component_gguf_models = dict(component_gguf_models or {})
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

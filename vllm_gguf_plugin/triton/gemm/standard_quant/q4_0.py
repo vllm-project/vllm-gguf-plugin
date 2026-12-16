@@ -1,6 +1,5 @@
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 Q4_0_BLOCK_SIZE = 32
 Q4_0_BLOCK_BYTES = 18

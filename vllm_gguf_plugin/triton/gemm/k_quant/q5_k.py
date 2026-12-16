@@ -1,6 +1,5 @@
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 from ..utils import (
     GGML_TYPE_Q5_K,
