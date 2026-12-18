@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 import torch.nn as nn
 from huggingface_hub import ResolvedRevision, hf_hub_download
+from torch.nn.parameter import UninitializedParameter
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.utils import (
     initialize_model,
@@ -25,6 +30,7 @@ from .gguf_utils import (
     resolve_explicit_mm_proj,
 )
 from .quantization import GGUFConfig, recursive_replace_vocab_modules
+from .quantization.utils import is_layer_skipped_gguf
 from .weight_utils import (
     download_gguf,
     download_mmproj,
@@ -69,6 +75,8 @@ def _revision_for_weights_repo(
 def _get_unquantized_modules(
     files: GGUFModelFiles,
     name_map: dict[str, str],
+    *,
+    tie_word_embeddings: bool = False,
 ) -> tuple[str, ...]:
     unquantized_tensors = get_gguf_unquantized_params(list(files.all_files))
     modules = {
@@ -77,6 +85,8 @@ def _get_unquantized_modules(
         if (mapped_name := name_map.get(gguf_name)) is not None
         and mapped_name.endswith(".weight")
     }
+    if tie_word_embeddings and "token_embd.weight" in unquantized_tensors:
+        modules.add("lm_head")
     return tuple(sorted(modules))
 
 
@@ -168,14 +178,13 @@ class GGUFModelLoader(BaseModelLoader):
 
         text_config = model_config.hf_config.get_text_config()
         backbone_names = get_gguf_tensor_names(files.backbone)
-        text_config.update(
-            {"tie_word_embeddings": "output.weight" not in backbone_names}
-        )
+        tie_word_embeddings = "output.weight" not in backbone_names
+        text_config.update({"tie_word_embeddings": tie_word_embeddings})
 
         name_map = adapter.build_name_map(files, model_config)
-        unquantized_modules = _get_unquantized_modules(files, name_map) + tuple(
-            adapter.extra_unquantized_modules
-        )
+        unquantized_modules = _get_unquantized_modules(
+            files, name_map, tie_word_embeddings=tie_word_embeddings
+        ) + tuple(adapter.extra_unquantized_modules)
         linear_layouts = adapter.get_linear_layouts(files, model_config, name_map)
         return adapter, GGUFLoadPlan(
             files, name_map, unquantized_modules, linear_layouts
@@ -196,9 +205,97 @@ class GGUFModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_model_files(model_config)
 
+    def _verify_weights_loaded(
+        self,
+        model: nn.Module,
+        loaded_weights: Iterable[str] | None,
+        adapter: BaseGGUFWeightsAdapter,
+    ) -> None:
+        if loaded_weights is None:
+            return
+
+        loaded = set(loaded_weights)
+        weights_to_load: set[str] = set()
+        aliases_by_param: dict[int, list[str]] = {}
+        for name, param in model.named_parameters(remove_duplicate=False):
+            aliases_by_param.setdefault(id(param), []).append(name)
+
+        for name, param in model.named_parameters():
+            if not isinstance(param, UninitializedParameter) and param.numel() == 0:
+                continue
+            weights_to_load.add(name)
+
+        extra_unquantized = list(adapter.extra_unquantized_modules)
+        if (
+            extra_unquantized
+            and (hf_to_vllm_mapper := getattr(model, "hf_to_vllm_mapper", None))
+            is not None
+        ):
+            extra_unquantized = hf_to_vllm_mapper.apply_list(extra_unquantized)
+        packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+
+        for name, module in model.named_modules():
+            prefix_dot = f"{name}." if name else ""
+            quant_method = getattr(module, "quant_method", None)
+            is_exempt = isinstance(quant_method, BaseKVCacheMethod) or (
+                bool(extra_unquantized)
+                and bool(name)
+                and is_layer_skipped_gguf(
+                    name, extra_unquantized, packed_modules_mapping
+                )
+            )
+            if is_exempt:
+                for param_name, _ in module.named_parameters():
+                    loaded.add(f"{prefix_dot}{param_name}")
+                continue
+
+            if isinstance(module, StackedColumnParallelLinear):
+                pop_missing_shards = getattr(module, "pop_missing_shards", None)
+                if callable(pop_missing_shards):
+                    weights_to_load.update(
+                        f"{prefix_dot}{shard_id}" for shard_id in pop_missing_shards()
+                    )
+            if (
+                isinstance(module, RoutedExperts)
+                and getattr(module.moe_config, "is_act_and_mul", True)
+                and (w13_weight_type := getattr(module, "w13_weight_type", None))
+                is not None
+                and (
+                    shard_weight_type := getattr(
+                        w13_weight_type, "shard_weight_type", None
+                    )
+                )
+            ):
+                for shard_id in ("w1", "w3"):
+                    if shard_id not in shard_weight_type:
+                        weights_to_load.add(f"{prefix_dot}w13_weight.{shard_id}")
+
+        for alias_names in aliases_by_param.values():
+            if any(alias in loaded for alias in alias_names):
+                loaded.update(alias_names)
+
+        weights_not_loaded = weights_to_load - loaded
+        if weights_not_loaded:
+            raise ValueError(
+                "Following weights were not initialized from "
+                f"checkpoint: {weights_not_loaded}"
+            )
+
+    def _load_and_verify_weights(
+        self,
+        model: nn.Module,
+        adapter: BaseGGUFWeightsAdapter,
+        plan: GGUFLoadPlan,
+        model_config: ModelConfig,
+    ) -> None:
+        loaded_weights = model.load_weights(
+            self._iter_weights(adapter, plan, model_config),
+        )
+        self._verify_weights_loaded(model, loaded_weights, adapter)
+
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         adapter, plan = self._prepare_adapter(model_config)
-        model.load_weights(self._iter_weights(adapter, plan, model_config))
+        self._load_and_verify_weights(model, adapter, plan, model_config)
 
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
@@ -226,8 +323,6 @@ class GGUFModelLoader(BaseModelLoader):
                     vllm_config.quant_config,
                     prefix=prefix,
                 )
-            model.load_weights(
-                self._iter_weights(adapter, plan, model_config),
-            )
+            self._load_and_verify_weights(model, adapter, plan, model_config)
             process_weights_after_loading(model, model_config, target_device)
         return model
