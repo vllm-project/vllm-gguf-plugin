@@ -41,9 +41,13 @@ def _resolve_gguf_weight_type_loader(
 
     def _gguf_weight_type_loader_v2(param, loaded_weight, loaded_shard_id=None):
         if loaded_shard_id is None and hasattr(param, "_store"):
+            if hasattr(layer, "validate_shard_id"):
+                layer.validate_shard_id(loaded_shard_id, param)
             param._store(loaded_weight)
             return
         if isinstance(loaded_shard_id, tuple) and hasattr(param, "_store"):
+            if hasattr(layer, "validate_shard_id"):
+                layer.validate_shard_id(loaded_shard_id, param)
             for shard_id in loaded_shard_id:
                 param._store(loaded_weight, shard_id=shard_id)
             return
